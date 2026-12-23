@@ -271,27 +271,29 @@ export function createDriver({ manifest }) {
       return { ok: true, batchId, state: res.state, wakeStatus, deliveryRef: res.wake_delivery ?? null };
     },
 
-    async respondToRequest({ seatId, threadId, nativeRequestId, message, attempt = 1, newDeliveryId, hostPort = null }) {
+    async respondToRequest({ seatId, threadId, deliveryId = null, nativeRequestId, message, attempt = 1, newDeliveryId, hostPort = null }) {
       if (!hostPort) {
-        return { ok: true, seatId, nativeRequestId, newDeliveryId: newDeliveryId ?? `oct_dlv_${nativeRequestId}_next` };
+        return { ok: true, recorded: true, seatId, nativeRequestId, newDeliveryId: newDeliveryId ?? `oct_dlv_${nativeRequestId}_next` };
       }
+      // Scope callId to seatId + deliveryId + nativeRequestId + attempt so distinct seats sharing a requestId never collide!
       const res = await hostPort.mcp.call({
-        callId: `oct-reply-${nativeRequestId}-${attempt}`,
+        callId: `oct-reply-${seatId ?? "seat"}-${deliveryId ?? "d0"}-${nativeRequestId}-${attempt}`,
         server: "octopus-collab",
         tool: "reply_thread",
         args: { thread_id: threadId, message, status: "continue" },
         safety: "unkeyed",
       });
-      if (res?.ok === false || res?.recorded === false) {
+      if (!res || res.ok === false || res.isError === true || res.recorded === false) {
         return {
           ok: false,
+          recorded: res?.recorded === false ? false : res?.recorded ?? null,
           seatId,
           nativeRequestId,
           code: res?.code ?? "HOST_UNAVAILABLE",
           reason: res?.reason ?? "Octopus reply_thread rejected",
         };
       }
-      return { ok: true, seatId, nativeRequestId, newDeliveryId: res?.delivery_id ?? newDeliveryId ?? null };
+      return { ok: true, recorded: true, seatId, nativeRequestId, newDeliveryId: res?.delivery_id ?? newDeliveryId ?? null };
     },
 
     async cancelSeat({ taskId, attempt = 1, hostPort = null }) {

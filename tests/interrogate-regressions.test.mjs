@@ -1399,6 +1399,46 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     const retrySealOk = relay(retrySealStart, await m42.call(retrySealStart.json.calls[0]));
     assert.equal(retrySealOk.status, 11);
     assert.equal(retrySealOk.json.ledger.sealed, true);
+
+    // R5-final: 2 seats sharing request_id "q1" get distinct callIds; ambiguous {ok:false} without recorded:false does NOT retry unkeyed; legacy bare-SHA plugin inventory detaches cleanly
+    const m5 = createFakeOctopusMcp();
+    const ph5 = path.join(t, "ph5.json");
+    fs.writeFileSync(ph5, JSON.stringify({ runId: "r5-shared-q1", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "b", target: "codex" }] }));
+    const r5 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph5]), m5);
+    const s5a = r5.json.ledger.seats.a;
+    const s5b = r5.json.ledger.seats.b;
+    relay(cli(["dispatch", "resume", "--run", "r5-shared-q1"]), {
+      events: [
+        { payload: { task_id: s5a.taskId, delivery_id: s5a.activeDeliveryId, status: "needs_input", request_id: "q1", question: "qa?" } },
+        { payload: { task_id: s5b.taskId, delivery_id: s5b.activeDeliveryId, status: "needs_input", request_id: "q1", question: "qb?" } },
+      ],
+    });
+    const ans5a = cli(["dispatch", "answer", "--run", "r5-shared-q1", "--seat", "a", "--request", "q1", "--message", "yes-a"]);
+    assert.equal(ans5a.status, 10);
+    assert.equal(relay(ans5a, { ok: true, recorded: true, delivery_id: "a-next" }, ["answer", "--seat", "a", "--request", "q1", "--message", "yes-a"]).status, 0);
+    const ans5b = cli(["dispatch", "answer", "--run", "r5-shared-q1", "--seat", "b", "--request", "q1", "--message", "yes-b"]);
+    assert.equal(ans5b.status, 10, "seat b with same request_id q1 must issue its own reply_thread, NEVER replay seat a's cached result");
+    // Ambiguous {ok:false} (without recorded:false) must NOT bump answerAttempt for blind unkeyed retry!
+    const ambig5b = relay(ans5b, { ok: false }, ["answer", "--seat", "b", "--request", "q1", "--message", "yes-b"]);
+    assert.equal(ambig5b.status, 3);
+    const retryAmbig5b = cli(["dispatch", "answer", "--run", "r5-shared-q1", "--seat", "b", "--request", "q1", "--message", "yes-b"]);
+    assert.equal(retryAmbig5b.status, 3, "ambiguous {ok:false} without recorded:false must NOT issue duplicate unkeyed reply_thread");
+
+    // Legacy bare-SHA256 plugin inventory detaches cleanly without false USER_EDITED_TARGET
+    const envLegP = makeEnv(path.join(t, "env-legp"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const tLegP = path.join(t, "TLegP");
+    const rLegP = runCli(["install", "--target", tLegP, "--attach", "orca", "--project", p], { env: envLegP }).json;
+    const refsDir = path.join(envLegP.RENACIMIENTO_DATA_HOME, "refs", rLegP.bundleRevision);
+    for (const rf of fs.readdirSync(refsDir).filter((f) => f.startsWith("attach-orca-"))) {
+      const rp = path.join(refsDir, rf);
+      const rec = JSON.parse(fs.readFileSync(rp, "utf8"));
+      for (const [k, v] of Object.entries(rec.pluginInventory ?? {})) {
+        if (typeof v === "string" && v.startsWith("file:")) rec.pluginInventory[k] = v.split(":")[2];
+      }
+      fs.writeFileSync(rp, JSON.stringify(rec, null, 2));
+    }
+    const detLegP = runCli(["uninstall", "--target", tLegP, "--detach", "orca", "--project", p], { env: envLegP });
+    assert.equal(detLegP.status, 0, "legacy bare-SHA pluginInventory must still detach cleanly");
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

@@ -58,14 +58,24 @@ function verifyDirMatchesInventory(dir, inventory) {
   const actual = snapshotDirHashes(dir);
   const expectedKeys = Object.keys(inventory).sort();
   const actualKeys = Object.keys(actual).sort();
-  for (const k of actualKeys) {
-    if (!Object.hasOwn(inventory, k)) {
-      return { ok: false, reason: `User-added file inside plugin directory: ${path.join(dir, k)}` };
+    for (const k of actualKeys) {
+      if (!Object.hasOwn(inventory, k)) {
+        return { ok: false, reason: `User-added file inside plugin directory: ${path.join(dir, k)}` };
+      }
+      const exp = inventory[k];
+      const act = actual[k];
+      // Support legacy bare-sha256 inventories from prior installs alongside versioned file:<mode>:<sha> (Astra R5)
+      const matches =
+        exp === act ||
+        (typeof exp === "string" &&
+          /^[0-9a-f]{64}$/i.test(exp) &&
+          typeof act === "string" &&
+          act.startsWith("file:") &&
+          act.split(":")[2] === exp);
+      if (!matches) {
+        return { ok: false, reason: `User-modified file inside plugin directory: ${path.join(dir, k)}` };
+      }
     }
-    if (inventory[k] !== actual[k]) {
-      return { ok: false, reason: `User-modified file inside plugin directory: ${path.join(dir, k)}` };
-    }
-  }
   for (const k of expectedKeys) {
     if (!Object.hasOwn(actual, k)) {
       return { ok: false, reason: `Missing plugin file: ${path.join(dir, k)}` };
@@ -439,10 +449,10 @@ export async function installDistribution({
             }
           }
         }
-        // Roll back newly committed entries on fresh install ONLY if each entry is still unedited/owned; drop refs/activeMap for removed entries (A, Astra-R4 #3)
+        // Roll back newly committed entries on fresh install ONLY if each entry is still unedited/owned; clear ALL non-preserved plan entries from activeMap (including absent paths)
         if (priorRefs.length === 0) {
           const preservedEdited = [];
-          const removedDirs = [];
+          const preservedSet = new Set();
           for (const item of plan) {
             if (!fs.existsSync(item.destDir)) continue;
             const safe = inspectTargetSafety(item.destDir, effectiveAdapterId, effectivePrefix, {
@@ -451,13 +461,15 @@ export async function installDistribution({
             });
             if (!safe.ok) {
               preservedEdited.push({ target: item.destDir, code: safe.code, reason: safe.reason });
+              preservedSet.add(item.destDir);
               continue;
             }
             fs.rmSync(item.destDir, { recursive: true, force: true });
-            removedDirs.push(item.destDir);
           }
           updateActiveMap(dataRoot, (map) => {
-            for (const dir of removedDirs) delete map.entries[dir];
+            for (const item of plan) {
+              if (!preservedSet.has(item.destDir)) delete map.entries[item.destDir];
+            }
             return map;
           });
           if (preservedEdited.length === 0) {
@@ -493,10 +505,12 @@ export async function installDistribution({
         return attRes;
       }
       if (attRes.warnings) warnings.push(...attRes.warnings);
+      // Prefer digest computed from the exact serialized bytes at the writer so an early concurrent edit cannot become the baseline
       const writtenRegSha256 =
-        attRes.registrationFile && fs.existsSync(attRes.registrationFile)
+        attRes.registrationSha256 ??
+        (attRes.registrationFile && fs.existsSync(attRes.registrationFile)
           ? crypto.createHash("sha256").update(fs.readFileSync(attRes.registrationFile)).digest("hex")
-          : null;
+          : null);
       // Record ONLY files owned/written by attach() so pre-existing user files are NEVER adopted (R2-07)
       const pluginInventory = attRes.pluginDir
         ? snapshotDirHashes(attRes.pluginDir, Array.isArray(attRes.ownedFiles) ? attRes.ownedFiles : null)

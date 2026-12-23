@@ -1220,14 +1220,14 @@ export async function answerDispatchRequest({
     requireBundleManifest: Boolean(ledger.pinnedDomain?.bundleRoot),
   });
   const journal = new HostOperationJournal({ stateRoot, scopeKind: "run", scopeId: runId });
-  const answerAttemptKey = `${seatId}:${nativeRequestId}`;
+  const answerAttemptKey = `${seatId}:${seat.activeDeliveryId ?? "d0"}:${nativeRequestId}`;
   ledger.answerAttempts = ledger.answerAttempts ?? {};
   ledger.lastAnswerRefused = ledger.lastAnswerRefused ?? {};
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
   } else {
-    // ONLY advance answerAttempt after a CONFIRMED non-recording refusal; preserve in-flight unkeyed guard (Opus R4-1 / Astra #2)!
+    // ONLY advance answerAttempt after an EXPLICIT confirmed recorded:false refusal; preserve in-flight & ambiguous unkeyed guard!
     const curAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
     if (ledger.lastAnswerRefused[answerAttemptKey] === curAttempt) {
       ledger.answerAttempts[answerAttemptKey] = curAttempt + 1;
@@ -1252,6 +1252,7 @@ export async function answerDispatchRequest({
       const resp = await adapter.driver.respondToRequest({
         seatId,
         threadId: seat.threadId,
+        deliveryId: seat.activeDeliveryId ?? null,
         agentId: seat.taskId,
         nativeRequestId,
         message,
@@ -1261,8 +1262,10 @@ export async function answerDispatchRequest({
         hostPort,
       });
       if (resp?.ok === false) {
-        ledger.lastAnswerRefused[answerAttemptKey] = answerAttempt;
-        store.saveAtomic(ledger);
+        if (resp.recorded === false) {
+          ledger.lastAnswerRefused[answerAttemptKey] = answerAttempt;
+          store.saveAtomic(ledger);
+        }
         return { status: "BLOCKED", code: resp.code ?? "HUMAN_RESPONSE_REQUIRED", cliExit: resp.code === "HUMAN_RESPONSE_REQUIRED" ? 12 : 3, runId, reason: resp.reason };
       }
       ledger.lastAnswerRefused[answerAttemptKey] = null;

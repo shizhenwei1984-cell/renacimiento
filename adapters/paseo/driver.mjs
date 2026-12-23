@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -317,8 +318,10 @@ export function createDriver({ manifest }) {
           bundleRevision,
           verifiedAt: new Date().toISOString(),
         };
-        fs.writeFileSync(regFile, JSON.stringify(record, null, 2) + "\n", "utf8");
-        return { status: "VERIFIED", registrationFile: regFile, serverVersion: srv.version };
+        const serialized = JSON.stringify(record, null, 2) + "\n";
+        const registrationSha256 = crypto.createHash("sha256").update(serialized, "utf8").digest("hex");
+        fs.writeFileSync(regFile, serialized, "utf8");
+        return { status: "VERIFIED", registrationFile: regFile, registrationSha256, serverVersion: srv.version };
       },
     },
   };

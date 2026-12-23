@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -331,8 +332,7 @@ export function createDriver({ manifest }) {
         const regDir = path.join(dataRoot, "registrations");
         fs.mkdirSync(regDir, { recursive: true });
         const regFile = path.join(regDir, "t3-code.json");
-        fs.writeFileSync(
-          regFile,
+        const serialized =
           JSON.stringify(
             {
               schemaVersion: 2,
@@ -346,10 +346,10 @@ export function createDriver({ manifest }) {
             },
             null,
             2
-          ) + "\n",
-          "utf8"
-        );
-        return { status: "VERIFIED", registrationFile: regFile, serverVersion: srv.version };
+          ) + "\n";
+        const registrationSha256 = crypto.createHash("sha256").update(serialized, "utf8").digest("hex");
+        fs.writeFileSync(regFile, serialized, "utf8");
+        return { status: "VERIFIED", registrationFile: regFile, registrationSha256, serverVersion: srv.version };
       },
     },
   };
