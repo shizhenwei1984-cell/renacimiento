@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "octopus",
+  "displayName": "Octopus",
+  "version": "0.1.0",
+  "defaultPrefix": "octopus-",
+  "driverEntry": "./driver.mjs",
+  "distributionMode": "owned_tree",
+  "allowUserDefaultRoles": false,
+  "setupSkill": "./skills/setup/SKILL.md",
+  "docs": {
+    "dispatch": "./docs/dispatch.md",
+    "roleConfig": "./docs/role-config.md",
+    "runtime": "./docs/runtime.md"
+  },
+  "extensions": {
+    "transport": "octopus-collab-mcp",
+    "supportsBatchOpenSeal": true,
+    "projectOnlyRoles": true
+  }
+}

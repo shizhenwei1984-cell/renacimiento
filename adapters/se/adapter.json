@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "se",
+  "displayName": "Super Engineering",
+  "version": "0.1.0",
+  "defaultPrefix": "se-",
+  "driverEntry": "./driver.mjs",
+  "distributionMode": "pointer_stub",
+  "allowUserDefaultRoles": true,
+  "setupSkill": "./skills/setup/SKILL.md",
+  "docs": {
+    "dispatch": "./docs/dispatch.md",
+    "roleConfig": "./docs/role-config.md",
+    "runtime": "./docs/runtime.md"
+  },
+  "extensions": {
+    "transport": "se-cli",
+    "maxTeamRoles": 8,
+    "auditGuard": "shared/readonly_guard.py"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "_fixture-dummy",
+  "displayName": "Fixture Dummy ADE",
+  "version": "0.1.0",
+  "defaultPrefix": "dummy-",
+  "driverEntry": "./driver.mjs",
+  "distributionMode": "pointer_stub",
+  "allowUserDefaultRoles": false,
+  "setupSkill": "./skills/setup/SKILL.md",
+  "docs": {
+    "dispatch": "./docs/dispatch.md",
+    "roleConfig": "./docs/role-config.md",
+    "runtime": "./docs/runtime.md"
+  }
+}
