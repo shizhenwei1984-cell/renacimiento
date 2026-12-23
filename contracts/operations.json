@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "operations": {
+    "feature.worker": {
+      "lifecycle": "resumable_ledger",
+      "authority": "write_isolated",
+      "placement": "independent_placed",
+      "sourceTransfer": "clean_head",
+      "artifactReturn": "git_branch_patch",
+      "freshContext": "required",
+      "vendorIndependence": "none",
+      "transcripts": "none"
+    },
+    "arena.candidate": {
+      "lifecycle": "parallel_fanout",
+      "authority": "write_isolated",
+      "placement": "independent_placed",
+      "sourceTransfer": "clean_head",
+      "artifactReturn": "file_artifacts",
+      "freshContext": "required",
+      "vendorIndependence": "preferred_disclose_skip",
+      "transcripts": "none"
+    },
+    "arena.cross_judge": {
+      "lifecycle": "single_turn",
+      "authority": "read_only_enforced",
+      "placement": "independent_placed",
+      "sourceTransfer": "none",
+      "artifactReturn": "inline_report",
+      "freshContext": "required",
+      "vendorIndependence": "preferred_disclose_skip",
+      "transcripts": "none",
+      "fallback": {
+        "vendorIndependence": "disclose_and_skip_judge"
+      }
+    },
+    "interrogate.adversary": {
+      "lifecycle": "parallel_fanout",
+      "authority": "write_isolated",
+      "placement": "independent_confined",
+      "sourceTransfer": "dirty_working_tree_verified",
+      "artifactReturn": "inline_report",
+      "freshContext": "required",
+      "vendorIndependence": "preferred_disclose_skip",
+      "transcripts": "none"
+    },
+    "swarm.write_slice": {
+      "lifecycle": "parallel_fanout",
+      "authority": "write_isolated",
+      "placement": "independent_confined",
+      "sourceTransfer": "clean_head",
+      "artifactReturn": "git_branch_patch",
+      "freshContext": "required",
+      "vendorIndependence": "none",
+      "transcripts": "none"
+    },
+    "swarm.readonly_slice": {
+      "lifecycle": "parallel_fanout",
+      "authority": "read_only_enforced",
+      "placement": "shared",
+      "sourceTransfer": "none",
+      "artifactReturn": "inline_report",
+      "freshContext": "required",
+      "vendorIndependence": "none",
+      "transcripts": "none"
+    },
+    "how.explore_audited": {
+      "lifecycle": "single_turn",
+      "authority": "read_only_audited",
+      "placement": "shared",
+      "sourceTransfer": "none",
+      "artifactReturn": "inline_report",
+      "freshContext": "optional",
+      "vendorIndependence": "none",
+      "transcripts": "none"
+    },
+    "eval.blinded_candidate": {
+      "lifecycle": "parallel_fanout",
+      "authority": "write_isolated",
+      "placement": "blinded_sanitized",
+      "sourceTransfer": "clean_head",
+      "artifactReturn": "file_artifacts",
+      "freshContext": "required",
+      "vendorIndependence": "none",
+      "transcripts": "scoped_transcript_or_qualified_fallback",
+      "fallback": {
+        "transcripts": "deterministic_artifact_checks_with_disclosure"
+      }
+    },
+    "eval.subjective_judge": {
+      "lifecycle": "single_turn",
+      "authority": "read_only_enforced",
+      "placement": "independent_placed",
+      "sourceTransfer": "none",
+      "artifactReturn": "inline_report",
+      "freshContext": "required",
+      "vendorIndependence": "required",
+      "transcripts": "none"
+    },
+    "no_prose.transcript_audit": {
+      "lifecycle": "single_turn",
+      "authority": "read_only_audited",
+      "placement": "shared",
+      "sourceTransfer": "none",
+      "artifactReturn": "inline_report",
+      "freshContext": "optional",
+      "vendorIndependence": "none",
+      "transcripts": "raw_file_open_audit"
+    },
+    "recall.history_mine": {
+      "lifecycle": "parallel_fanout",
+      "authority": "read_only_audited",
+      "placement": "shared",
+      "sourceTransfer": "none",
+      "artifactReturn": "inline_report",
+      "freshContext": "optional",
+      "vendorIndependence": "none",
+      "transcripts": "scoped_transcript_or_qualified_fallback",
+      "fallback": {
+        "transcripts": "git_and_shared_record_only_with_disclosure"
+      }
+    }
+  }
+}

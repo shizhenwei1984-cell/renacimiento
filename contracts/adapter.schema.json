@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "renacimiento ADE Adapter Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "displayName",
+    "version",
+    "defaultPrefix",
+    "driverEntry",
+    "distributionMode",
+    "allowUserDefaultRoles",
+    "setupSkill",
+    "docs"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9_][a-z0-9_-]*$" },
+    "displayName": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "defaultPrefix": { "type": "string" },
+    "driverEntry": { "type": "string", "minLength": 1 },
+    "distributionMode": {
+      "type": "string",
+      "enum": ["pointer_stub", "owned_tree", "native_plugin", "server_registered"]
+    },
+    "allowUserDefaultRoles": { "type": "boolean" },
+    "setupSkill": { "type": "string", "minLength": 1 },
+    "docs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dispatch", "roleConfig", "runtime"],
+      "properties": {
+        "dispatch": { "type": "string", "minLength": 1 },
+        "roleConfig": { "type": "string", "minLength": 1 },
+        "runtime": { "type": "string", "minLength": 1 }
+      }
+    },
+    "extensions": { "type": "object" }
+  }
+}

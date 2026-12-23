@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "renacimiento ADE Role Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "adapterId", "budget", "roles"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "adapterId": { "type": "string", "minLength": 1 },
+    "profile": { "type": "string" },
+    "projectIdentity": { "type": "string" },
+    "budget": { "type": "string", "enum": ["large", "medium", "small"] },
+    "roles": { "type": "object" }
+  }
+}
