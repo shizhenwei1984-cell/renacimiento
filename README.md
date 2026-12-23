@@ -15,9 +15,34 @@ All skills under [`skills/`](./skills/) follow the portable Agent Skills format 
 
 ## Get started
 
-1. Point your agent host at [`skills/`](./skills/) (by symlinking or copying into your project or personal skills directory, such as `.agents/skills/`).
-2. Configure your preferred models and reasoning settings directly in your agent host.
-3. Start any non-trivial task with [`/poteto-mode`](./skills/poteto-mode/SKILL.md), stating the goal and a check that can pass or fail.
+### Unified Multi-ADE Install (Recommended)
+
+`renacimiento` adapts the 58 portable skills to five Agent Development Environments (**Octopus**, **Super Engineering (SE)**, **Orca**, **Paseo**, and **T3 Code**) through one unified installation (59 entries: 58 portable skills + 1 unified `rn-setup`, zero edits to `skills/`):
+
+```bash
+# Install one unified rn-* skill set (default) with optional Orca/Paseo/T3 attachments
+node bin/renacimiento.mjs install --prefix rn- --attach orca,paseo,t3-code --json
+
+# Or install bare canonical names (fails closed on collisions with a --prefix rn- hint)
+node bin/renacimiento.mjs install --prefix "" --json
+
+# Or install a statically pinned per-ADE command set alongside the unified set
+node bin/renacimiento.mjs install --adapter octopus --prefix oct- --json
+
+# Check installation integrity & host capabilities
+node bin/renacimiento.mjs doctor --target <target-dir> --prefix rn- --json
+
+# Configure role routing (two-phase plan -> apply --expect <digest>)
+node bin/renacimiento.mjs setup plan --adapter se --scope project --plan /tmp/plan.json --json
+```
+
+**Retiring legacy `se-*` / `octopus-*` skill packs**: `renacimiento` never overwrites foreign-owned directories (`FOREIGN_COLLISION`, exit `4`). Install under `--prefix rn-` first, verify with `doctor`, and then remove legacy directories manually once satisfied.
+
+**Direct standalone use (no ADE)**: Point your agent host directly at [`skills/`](./skills/) for single-agent workflows; start any non-trivial task with [`/poteto-mode`](./skills/poteto-mode/SKILL.md).
+
+**Architecture & verification**:
+- [Multi-ADE Adaptation Architecture](./docs/architecture/multi-ade.md) and [Slice 2 Design (Unified Naming & Real Drivers)](./docs/architecture/slice2-design.md)
+- Run the full verification suite: `npm run verify` (`node scripts/run-tests.mjs && node scripts/verify-adapters.mjs && python3 scripts/verify-harness-free.py`)
 
 New here? Read the [guide](./docs/guide/README.md) or ask [`/poteto-help`](./skills/poteto-help/SKILL.md).
 
