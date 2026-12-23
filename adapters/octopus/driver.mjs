@@ -125,13 +125,24 @@ export function createDriver({ manifest }) {
         args: {},
         safety: "unkeyed",
       });
+      const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      const resolvedId = res?.snapshot_id ?? res?.source_snapshot_id ?? null;
+      const hasDirtyPatch =
+        res?.dirty === true ||
+        (typeof res?.staged_patch_sha256 === "string" && res.staged_patch_sha256 !== EMPTY_SHA256) ||
+        (typeof res?.unstaged_patch_sha256 === "string" && res.unstaged_patch_sha256 !== EMPTY_SHA256) ||
+        (typeof res?.untracked_file_count === "number" && res.untracked_file_count > 0);
       return {
-        ok: Boolean(res?.source_snapshot_id),
-        snapshotId: res?.source_snapshot_id ?? null,
+        ok: Boolean(resolvedId),
+        snapshotId: resolvedId,
         gitRoot: res?.git_root ?? gitRoot,
-        headSha: res?.head_sha ?? headSha,
-        scope: res?.dirty ? "dirty_working_tree" : "clean_head",
-        sourceDigest: res?.source_digest ?? sourceDigest,
+        headSha: res?.head ?? res?.head_sha ?? headSha,
+        scope: hasDirtyPatch ? "dirty_working_tree" : "clean_head",
+        sourceDigest: res?.fingerprint ?? res?.source_digest ?? sourceDigest,
+        stagedPatchSha256: res?.staged_patch_sha256 ?? null,
+        unstagedPatchSha256: res?.unstaged_patch_sha256 ?? null,
+        untrackedFileCount: res?.untracked_file_count ?? 0,
+        readOnlyEnforcement: res?.read_only_enforcement ?? null,
         materialized: true,
         isolationEnforced: false,
       };
@@ -336,10 +347,22 @@ export function createDriver({ manifest }) {
       });
       return (res?.events ?? []).map((ev) => {
         const p = ev.payload ?? {};
+        const taskId = ev.task_id ?? p.task_id ?? null;
+        const threadId = ev.thread_id ?? p.thread_id ?? null;
+        const deliveryId = p.result_delivery_id ?? p.delivery_id ?? ev.delivery_id ?? null;
+        const rawStatus = p.outcome ?? p.status ?? "running";
+        const nativeStatus =
+          rawStatus === "agreed"
+            ? "done"
+            : rawStatus === "blocked"
+              ? "failed"
+              : rawStatus === "continue"
+                ? "running"
+                : rawStatus;
         const pendingRequest =
-          p.status === "needs_input" || p.pending_request
+          rawStatus === "needs_input" || p.status === "needs_input" || p.pending_request
             ? p.pending_request ?? {
-                nativeRequestId: p.request_id ?? p.delivery_id ?? `req-${p.task_id ?? "unknown"}`,
+                nativeRequestId: p.request_id ?? deliveryId ?? `req-${taskId ?? "unknown"}`,
                 kind: p.request_kind ?? "question",
                 prompt: p.question ?? p.message ?? "",
                 permittedResponder: p.permitted_responder ?? "coordinator",
@@ -349,10 +372,14 @@ export function createDriver({ manifest }) {
         return {
           type: "SEAT_OBSERVED",
           seatId: p.seat_id ?? null,
-          taskId: p.task_id ?? null,
-          deliveryId: p.result_delivery_id ?? p.delivery_id ?? null,
-          nativeStatus: p.status ?? "running",
+          taskId,
+          threadId,
+          deliveryId,
+          nativeStatus,
           rawOutput: p.raw_output ?? p.message ?? null,
+          summary: p.summary ?? null,
+          artifacts: Array.isArray(p.artifacts) ? p.artifacts : null,
+          modifiedFiles: Array.isArray(p.modified_files) ? p.modified_files : null,
           report: p.report ?? null,
           pendingRequest,
         };

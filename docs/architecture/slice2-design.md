@@ -481,15 +481,18 @@ Base gate required green at the end of every unit:
 - **Q4 (Delegation with zero active ADEs)**: **Locked — Fail-closed (`ADE_UNRESOLVED`).** Pure single-agent skills execute normally with zero ADEs; delegated and role-routed operations fail closed with `ADE_UNRESOLVED` (no silent downgrade to harness-native subagents).
 
 ### Live Probes (P11–P12 Before `slice2-core-freeze`; P1–P10 During Units 9–14; Treated as `unknown` / `BLOCKED` Until Settled)
-- **P11 *(before `slice2-core-freeze`)*:** Exact root directories read by each underlying loader, whether loaders recurse into hidden subdirectories, and live flat/recursive loader behavior across upgrade/rollback and aliases (may affect frozen `distribution/harness-roots.json`).
-- **P12 *(before `slice2-core-freeze`)*:** Whether sandboxed harnesses can write to external run/op storage (`${XDG_STATE_HOME}` / `%LOCALAPPDATA%`; may affect frozen `runtime/ledger-store.mjs`).
-- **P1**: Octopus lost-receipt correlation boundaries (`await_events(after_seq)` bounded/global inbox may support `found` but cannot prove `proven_absent`) and post-delivery-rotation report recovery.
-- **P2**: Orca pre-`taskId` and post-`taskId` (`dispatch-show`) lost-receipt recovery boundaries.
-- **P3**: SE `--idempotency-key` retention across completion and restarts (testing same caller vs. different caller separately; until proved, SE launch remains `unkeyed`).
-- **P4**: Exact JSON envelope returned by live `se team run` and `se team status`, plus file-only brief transport and multi-run wake fan-in behavior.
-- **P5**: T3 CLI exit-2 owning `runId` visibility, internal `keyScope` retention across provider session restarts, and `outside_mcp` placement proof.
-- **P6**: Orca trusted-worker plugin spawning bundled CLI across Windows → WSL and plugin approval UX.
-- **P7**: Octopus materialized snapshot staged vs. unstaged index preservation on dirty trees.
-- **P8**: Live ADE × harness × surface matrix of non-secret session env vars (separating `detection.rules[].envPresent` from `hostProcessEnv`, including nested shells and tmux shells outliving the ADE; verifying SE `SUPER_ENGINEERING_*` caller vars).
-- **P9**: Whether each underlying harness/ADE can suppress user-scope unified skills for a single blinded candidate (determines whether `eval` / `no-prose` Condition C can run alongside a user-scope unified install) plus raw file-open transcript availability.
-- **P10**: Whether `se team run --worktree` accepts an external `git clone` directory vs. `git worktree add` (determines SE independent per-seat placement).
+
+> Detailed host evidence, recorded commands, and driver calibrations from the 2026-12-23 macOS live probe run are documented in [live-probes.md](./live-probes.md).
+
+- **P11 *(before `slice2-core-freeze`)* `[PARTIAL — macOS AGY settled]`:** Exact root directories read by each underlying loader, whether loaders recurse into hidden subdirectories, and live flat/recursive loader behavior across upgrade/rollback and aliases (may affect frozen `distribution/harness-roots.json`). Observed macOS AGY loads both `~/.agents/skills` and `~/.gemini/config/skills`; see [live-probes.md](./live-probes.md).
+- **P12 *(before `slice2-core-freeze`)* `[SETTLED — macOS AGY]`:** Whether sandboxed harnesses can write to external run/op storage (`${XDG_STATE_HOME}` / `%LOCALAPPDATA%`; may affect frozen `runtime/ledger-store.mjs`). Verified `~/.local/state`, `~/.local/share`, and `~/.config` are writable from the sandboxed macOS AGY session.
+- **P1 `[SETTLED — Level 0 live]`**: Octopus lost-receipt correlation boundaries (`await_events(after_seq)` bounded/global inbox may support `found` but cannot prove `proven_absent`) and post-delivery-rotation report recovery. Live schema & `await_events` execution confirmed; driver calibrated.
+- **P2 `[NOT_INSTALLED_ON_HOST]`**: Orca pre-`taskId` and post-`taskId` (`dispatch-show`) lost-receipt recovery boundaries.
+- **P3 `[PARTIAL — Level 0 CLI contract; SE APP_STOPPED]`**: SE `--idempotency-key` retention across completion and restarts (testing same caller vs. different caller separately; until live daemon replay proves post-completion retention, SE launch remains `unkeyed`).
+- **P4 `[PARTIAL — Level 0 CLI flags calibrated; SE APP_STOPPED]`**: Exact JSON envelope returned by live `se team run` and `se team status`, plus file-only brief transport and multi-run wake fan-in behavior. Confirmed `se team run` accepts `--prompt TEXT` only (no `--prompt-file`/`--result-file`; `--result-file` belongs on `se team report`).
+- **P5 `[NOT_INSTALLED_ON_HOST]`**: T3 CLI exit-2 owning `runId` visibility, internal `keyScope` retention across provider session restarts, and `outside_mcp` placement proof.
+- **P6 `[NOT_INSTALLED_ON_HOST]`**: Orca trusted-worker plugin spawning bundled CLI across Windows → WSL and plugin approval UX.
+- **P7 `[SETTLED — Live Octopus snapshot]`**: Octopus materialized snapshot staged vs. unstaged index preservation on dirty trees. Live clean + dirty `prepare_source_snapshot` runs verified distinct `staged_patch_sha256`, `unstaged_patch_sha256`, and `untracked_file_count`; driver calibrated.
+- **P8 `[PARTIAL — Octopus GUI ACP settled; others pending]`**: Live ADE × harness × surface matrix of non-secret session env vars (confirmed 0 `OCTOPUS_*` env vars in live Octopus GUI ACP session; SE `SUPER_ENGINEERING_*` live check awaits running SE app).
+- **P9 `[PARTIAL — Fail-closed confirmed on Octopus]`**: Whether each underlying harness/ADE can suppress user-scope unified skills for a single blinded candidate (determines whether `eval` / `no-prose` Condition C can run alongside a user-scope unified install) plus raw file-open transcript availability.
+- **P10 `[PARTIAL — Level 0 CLI contract; SE APP_STOPPED]`**: Whether `se team run --worktree` accepts an external `git clone` directory vs. `git worktree add` (determines SE independent per-seat placement).

@@ -39,7 +39,19 @@ export function createFakeOctopusMcp({ fault = null } = {}) {
       }
 
       if (tool === "prepare_source_snapshot") {
-        return { source_snapshot_id: "snap-fake-1", dirty: false, head_sha: "abc1234" };
+        const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        return {
+          snapshot_id: "snap-fake-1",
+          fingerprint: "996bd260fa53d5a2faab243b5ee27183b55601ed46eda84dda9a4e729f94a1f4",
+          head: "abc1234",
+          staged_patch_sha256: EMPTY_SHA256,
+          unstaged_patch_sha256: EMPTY_SHA256,
+          untracked_file_count: 0,
+          untracked_bytes: 0,
+          include_uncommitted: args.include_uncommitted !== false,
+          snapshot_storage: "in_run_host_memory_private_temp_store",
+          read_only_enforcement: "worktree_copy_with_agent_plan_mode",
+        };
       }
 
       if (tool === "batch_open") {

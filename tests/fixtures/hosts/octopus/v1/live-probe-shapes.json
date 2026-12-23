@@ -1,0 +1,70 @@
+{
+  "recordedAt": "2026-12-23",
+  "hostApp": "/Applications/Octopus-0D.app",
+  "mcpServer": "octopus-collab",
+  "orchestrator_capabilities": {
+    "strict_isolation": false
+  },
+  "list_peers": {
+    "requiredTopLevelKeys": ["caller_session_id", "default_isolation", "active_sessions", "available_agents"],
+    "observedAvailableAgents": ["codex", "agy", "cursor", "devin"]
+  },
+  "prepare_source_snapshot": {
+    "requiredTopLevelKeys": [
+      "snapshot_id",
+      "fingerprint",
+      "head",
+      "staged_patch_sha256",
+      "unstaged_patch_sha256",
+      "untracked_file_count",
+      "untracked_bytes",
+      "include_uncommitted",
+      "snapshot_storage",
+      "read_only_enforcement"
+    ],
+    "emptyPatchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "await_events": {
+    "requiredTopLevelKeys": ["events", "cursor"],
+    "eventTopLevelKeys": [
+      "event_id",
+      "seq",
+      "kind",
+      "state",
+      "owner_session_id",
+      "actor_session_id",
+      "at",
+      "thread_id",
+      "task_id",
+      "delivery_id",
+      "payload"
+    ],
+    "payloadKeys": [
+      "message",
+      "status",
+      "round",
+      "message_id",
+      "recipient",
+      "outcome",
+      "summary",
+      "artifacts",
+      "modified_files",
+      "delivery_id",
+      "exit_reason",
+      "delivery"
+    ]
+  },
+  "reply_thread": {
+    "supportedArgs": [
+      "thread_id",
+      "message",
+      "status",
+      "outcome",
+      "summary",
+      "artifacts",
+      "modified_files",
+      "delivery_id",
+      "idempotency_key"
+    ]
+  }
+}

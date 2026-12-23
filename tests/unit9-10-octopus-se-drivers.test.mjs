@@ -155,3 +155,160 @@ test("U10-1: real SE driver verifies flags against fake CLI, enforces explicit a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("U9-2: live-calibrated Octopus prepareSource & reconcile match observed Octopus-0D.app MCP schemas", async () => {
+  const oct = await runtime.loadAdapter(REPO_ROOT, "octopus");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rn-u9-live-cal-"));
+  try {
+    const journal = new runtime.HostOperationJournal({ stateRoot: tmp, scopeKind: "run", scopeId: "r-oct-cal" });
+    journal.init({ adapterId: "octopus", route: "attached_mcp", command: "dispatch.start" });
+
+    const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const liveShapedMcp = {
+      async listTools() {
+        return { server: "octopus-collab", tools: [] };
+      },
+      async call({ tool }) {
+        if (tool === "prepare_source_snapshot") {
+          return {
+            snapshot_id: "snap-live-99",
+            fingerprint: "deadbeef1234",
+            head: "bd5a42fcd716f3f56b451217fd4d5dbab587fcfe",
+            staged_patch_sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            unstaged_patch_sha256: EMPTY_SHA256,
+            untracked_file_count: 0,
+            untracked_bytes: 0,
+            include_uncommitted: true,
+            snapshot_storage: "in_run_host_memory_private_temp_store",
+            read_only_enforcement: "worktree_copy_with_agent_plan_mode",
+          };
+        }
+        if (tool === "await_events") {
+          return {
+            cursor: 2850,
+            events: [
+              {
+                event_id: "evt_2850_1",
+                seq: 2850,
+                kind: "report",
+                state: "delivered",
+                thread_id: "t_100",
+                task_id: "task_100",
+                delivery_id: "dlv_100",
+                payload: {
+                  message: "Review complete.",
+                  status: "agreed",
+                  outcome: "agreed",
+                  summary: "Done",
+                  artifacts: ["docs/a.md"],
+                  modified_files: [],
+                  delivery_id: "dlv_100",
+                  exit_reason: "agreed",
+                },
+              },
+              {
+                event_id: "evt_2851_2",
+                seq: 2851,
+                kind: "report",
+                state: "recorded",
+                thread_id: "t_101",
+                task_id: "task_101",
+                delivery_id: "dlv_101",
+                payload: {
+                  message: "Need clarification?",
+                  status: "needs_input",
+                  outcome: "needs_input",
+                  delivery_id: "dlv_101",
+                },
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    };
+
+    const hostPort = runtime.createJournaledHostPort({ journal, projectRoot: tmp, inProcessMcp: liveShapedMcp });
+    const src = await oct.driver.prepareSource({ gitRoot: tmp, headSha: "000", sourceDigest: "x", hostPort });
+    assert.equal(src.ok, true);
+    assert.equal(src.snapshotId, "snap-live-99");
+    assert.equal(src.headSha, "bd5a42fcd716f3f56b451217fd4d5dbab587fcfe");
+    assert.equal(src.sourceDigest, "deadbeef1234");
+    assert.equal(src.scope, "dirty_working_tree");
+    assert.equal(src.readOnlyEnforcement, "worktree_copy_with_agent_plan_mode");
+
+    const obs = await oct.driver.reconcile({ taskIds: ["task_100", "task_101"], hostPort });
+    assert.equal(obs.length, 2);
+    assert.equal(obs[0].taskId, "task_100");
+    assert.equal(obs[0].threadId, "t_100");
+    assert.equal(obs[0].deliveryId, "dlv_100");
+    assert.equal(obs[0].nativeStatus, "done");
+    assert.deepEqual(obs[0].artifacts, ["docs/a.md"]);
+    assert.equal(obs[1].taskId, "task_101");
+    assert.equal(obs[1].nativeStatus, "needs_input");
+    assert.ok(obs[1].pendingRequest);
+    assert.equal(obs[1].pendingRequest.nativeRequestId, "dlv_101");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("U9-3: setup plan --op preserves pinned --project and --plan across Octopus exit-10 relay resume", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rn-u9-setup-resume-"));
+  try {
+    const proj = path.join(tmp, "my-proj");
+    const planFile = path.join(tmp, "out-plan.json");
+    fs.mkdirSync(proj, { recursive: true });
+    const env = {
+      ...process.env,
+      RENACIMIENTO_STATE_HOME: path.join(tmp, "state"),
+      RENACIMIENTO_DATA_HOME: path.join(tmp, "data"),
+      RENACIMIENTO_CONFIG_HOME: path.join(tmp, "cfg"),
+    };
+    const r1 = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "bin/renacimiento.mjs"),
+        "setup",
+        "plan",
+        "--adapter",
+        "octopus",
+        "--scope",
+        "project",
+        "--project",
+        proj,
+        "--plan",
+        planFile,
+        "--json",
+      ],
+      { cwd: REPO_ROOT, env, encoding: "utf8" }
+    );
+    assert.equal(r1.status, 10, r1.stdout + r1.stderr);
+    const step1 = JSON.parse(r1.stdout);
+    const payload = JSON.stringify({
+      opId: step1.opId,
+      stepId: step1.stepId,
+      requestDigest: step1.requestDigest,
+      results: {
+        [step1.calls[0].callId]: {
+          caller_session_id: "sess-1",
+          available_agents: [{ agent_id: "codex", model_vendor: "openai" }],
+        },
+      },
+    });
+    // Resume WITHOUT repeating --project or --plan
+    const r2 = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "bin/renacimiento.mjs"), "setup", "plan", "--op", step1.opId, "--results", "-", "--json"],
+      { cwd: REPO_ROOT, env, input: payload, encoding: "utf8" }
+    );
+    assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+    const plan = JSON.parse(r2.stdout);
+    assert.equal(plan.canonicalProjectPath, fs.realpathSync(proj));
+    assert.equal(plan.targetPath, path.join(proj, ".renacimiento", "roles.octopus.json"));
+    assert.equal(fs.existsSync(planFile), true, "pinned --plan output file must be written on relay resume");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

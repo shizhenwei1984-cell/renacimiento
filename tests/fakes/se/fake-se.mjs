@@ -45,10 +45,20 @@ if (args[0] === "team" && args[1] === "list") {
 
 if (args[0] === "team" && args[1] === "run") {
   const labels = [];
+  const prompts = [];
   let key = null;
   for (let i = 2; i < args.length; i += 1) {
+    if (args[i] === "--prompt-file" || args[i] === "--result-file") {
+      process.stderr.write(`error: unsupported flag on se team run: ${args[i]}\n`);
+      process.exit(2);
+    }
     if (args[i] === "--label") labels.push(args[++i]);
+    else if (args[i] === "--prompt") prompts.push(args[++i]);
     else if (args[i] === "--idempotency-key") key = args[++i];
+  }
+  if (labels.length === 0 || prompts.length !== labels.length) {
+    process.stderr.write("error: se team run requires one --prompt TEXT per --label\n");
+    process.exit(2);
   }
   const members = labels
     .filter((_, idx) => !(fault === "missing-role" && idx === labels.length - 1))

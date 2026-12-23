@@ -1,14 +1,8 @@
-Usage: se team run [options]
+Usage:
+  se team run --label LABEL [--provider KEY] [--model ID] [--reasoning LEVEL] --prompt TEXT [--label LABEL ... --prompt TEXT...] [--notify self] [--issue REF]... [--idempotency-key KEY] [--worktree PATH] [--output text|json]
+  se team report --run ID --role LABEL --status done|failed --summary TEXT [--result-file PATH] [--worktree PATH] [--output text|json]
+  se team status [--run ID] [--worktree PATH] [--output text|json]
+  se team list [--worktree PATH] [--output text|json]
+  se team cancel --run ID [--worktree PATH] [--output text|json]
 
-Options:
-  --label <name>              Seat label (repeatable, 1-8 roles)
-  --provider <provider>       Provider ID for preceding label
-  --model <model>             Model ID for preceding label
-  --reasoning <level>         Reasoning effort (low|medium|high)
-  --prompt <text>             Inline prompt text
-  --prompt-file <path>        File containing prompt brief
-  --result-file <path>        External result output file path
-  --notify <target>           Wake target (self)
-  --idempotency-key <key>     Caller-scoped submission key
-  --worktree <path>           Single worktree path shared by team run
-  --output <format>           Output format (text|json)
+Recorded from: super.engineering-cli 95a6731762fbe5bbd1d493a51ab6480743633b5a api=46 watch=7 hooks=15 history=3 git=11

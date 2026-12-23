@@ -6,10 +6,36 @@ function loadHostConfig(adapterDir) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+function findOnPath(binName) {
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // keep searching
+    }
+  }
+  return null;
+}
+
 function resolveSeBin(hostCfg, overrideBin = null) {
   if (overrideBin) return overrideBin;
   if (process.env[hostCfg.envOverride]) return process.env[hostCfg.envOverride];
-  return hostCfg.binaryName || "se";
+  const binName = hostCfg.binaryName || "se";
+  const onPath = findOnPath(binName);
+  if (onPath) return binName;
+  for (const cand of hostCfg.appBundleCandidates ?? []) {
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      if (fs.statSync(cand).isFile()) return cand;
+    } catch {
+      // try next candidate
+    }
+  }
+  return binName;
 }
 
 export function createDriver({ adapterDir, manifest }) {
@@ -195,15 +221,21 @@ export function createDriver({ adapterDir, manifest }) {
       for (const seat of orderedSeats) {
         const promptFile = path.join(briefsDir, `${seat.seatId}.md`);
         const reportFile = path.join(reportsDir, `${seat.seatId}.md`);
-        fs.writeFileSync(promptFile, seat.goal ?? `Work on ${seat.seatId}\n`, "utf8");
+        const baseGoal = seat.goal ?? `Work on ${seat.seatId}`;
+        const promptText = [
+          baseGoal,
+          "",
+          `External brief copy: ${promptFile}`,
+          `When finished, report via \`se team report --run <RUN_ID> --role ${seat.seatId} --status done|failed --summary "<one paragraph>" --result-file ${reportFile}\`.`,
+        ].join("\n");
+        fs.writeFileSync(promptFile, `${promptText}\n`, "utf8");
         reportBySeat.set(seat.seatId, reportFile);
 
         args.push("--label", seat.seatId);
         if (seat.provider) args.push("--provider", seat.provider);
         if (seat.model) args.push("--model", seat.model);
         if (seat.reasoning) args.push("--reasoning", seat.reasoning);
-        args.push("--prompt-file", promptFile);
-        args.push("--result-file", reportFile);
+        args.push("--prompt", promptText);
       }
 
       // Key supplied, replay safety unkeyed until P3 proves post-completion retention
@@ -275,7 +307,7 @@ export function createDriver({ adapterDir, manifest }) {
         supported: false,
         taskId,
         code: "HOST_CAPABILITY_MISSING",
-        reason: "SE CLI does not support per-seat cancellation",
+        reason: "SE per-seat cancel (`se agent stop` / `se team cancel`) remains fail-closed until live daemon response envelope is verified",
       };
     },
 

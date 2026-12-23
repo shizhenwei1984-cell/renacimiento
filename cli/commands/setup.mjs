@@ -243,9 +243,14 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     );
   }
 
-  // If continuing an existing setup plan --op <opId>, recover pinned adapterId & route from journal BEFORE resolveActiveAde! (C20)
+  // If continuing an existing setup plan --op <opId>, recover pinned adapterId, route & target params from journal BEFORE resolveActiveAde! (C20)
   let resolvedAdapterId = flags.adapter ?? null;
   let resolvedRoute = flags.route ?? null;
+  let effectiveProjectRoot = projectRoot;
+  let effectiveScope = scope;
+  let effectiveProfile = profile;
+  let effectivePlanPath = flags.plan ?? null;
+  let effectiveAnswersPath = flags.answers ?? null;
   let existingOpJournal = null;
   if (subcommand === "plan" && flags.op) {
     const j = new HostOperationJournal({ stateRoot, scopeKind: "op", scopeId: flags.op });
@@ -253,6 +258,12 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     if (existingOpJournal) {
       resolvedAdapterId = existingOpJournal.adapterId;
       resolvedRoute = existingOpJournal.route;
+      const pinned = existingOpJournal.pinnedDomain ?? {};
+      if (!flags.project && pinned.projectRoot) effectiveProjectRoot = pinned.projectRoot;
+      if (!flags.scope && pinned.scope) effectiveScope = pinned.scope;
+      if (!flags.profile && pinned.profile !== undefined) effectiveProfile = pinned.profile;
+      if (!flags.plan && pinned.planPath) effectivePlanPath = pinned.planPath;
+      if (!flags.answers && pinned.answersPath) effectiveAnswersPath = pinned.answersPath;
     }
   }
 
@@ -334,7 +345,7 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
   }
 
   if (subcommand === "plan") {
-    if (scope === "user" && adapter.manifest.allowUserDefaultRoles !== true) {
+    if (effectiveScope === "user" && adapter.manifest.allowUserDefaultRoles !== true) {
       return {
         status: "BLOCKED",
         code: "INVALID_ROLE_CONFIG",
@@ -343,14 +354,31 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
       };
     }
 
-    const targetPath = targetRoleFilePath({ adapterId: adapter.id, scope, projectRoot, configRoot, profile });
-    const baseRoot = scope === "user" ? configRoot : projectRoot;
+    const targetPath = targetRoleFilePath({
+      adapterId: adapter.id,
+      scope: effectiveScope,
+      projectRoot: effectiveProjectRoot,
+      configRoot,
+      profile: effectiveProfile,
+    });
+    const baseRoot = effectiveScope === "user" ? configRoot : effectiveProjectRoot;
     const contain = assertContainedNoSymlinkPath(baseRoot, targetPath);
     if (!contain.ok) return { status: "REFUSED", ...contain };
 
     const opId = flags.op ?? `setup-${crypto.randomBytes(6).toString("hex")}`;
     const journal = new HostOperationJournal({ stateRoot, scopeKind: "op", scopeId: opId });
-    journal.init({ adapterId: adapter.id, route: resolvedRoute, command: "setup.plan" });
+    journal.init({
+      adapterId: adapter.id,
+      route: resolvedRoute,
+      command: "setup.plan",
+      pinnedDomain: {
+        projectRoot: effectiveProjectRoot,
+        scope: effectiveScope,
+        profile: effectiveProfile,
+        planPath: effectivePlanPath,
+        answersPath: effectiveAnswersPath,
+      },
+    });
     if (flags.results) {
       const rawResults = flags.results === "-" ? stdinText : fs.readFileSync(flags.results, "utf8");
       const ing = journal.ingestRelayResults(rawResults);
@@ -358,14 +386,14 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     }
     const hostPort = createJournaledHostPort({
       journal,
-      projectRoot,
+      projectRoot: effectiveProjectRoot,
       hostProcessEnv: adapter.manifest.hostProcessEnv ?? [],
     });
 
     let rawCatalog = {};
     try {
       if (typeof adapter.driver.setup?.fetchCatalog === "function") {
-        rawCatalog = await adapter.driver.setup.fetchCatalog({ projectRoot, route: resolvedRoute, hostPort });
+        rawCatalog = await adapter.driver.setup.fetchCatalog({ projectRoot: effectiveProjectRoot, route: resolvedRoute, hostPort });
       }
     } catch (err) {
       if (err instanceof HostCallPendingError) {
@@ -375,11 +403,11 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     }
 
     const { peers, catalogDigest } = normalizeCatalog(rawCatalog);
-    const answers = flags.answers ? JSON.parse(fs.readFileSync(flags.answers, "utf8")) : {};
+    const answers = effectiveAnswersPath ? JSON.parse(fs.readFileSync(effectiveAnswersPath, "utf8")) : {};
     const draftDoc = {
       schemaVersion: 1,
       adapterId: adapter.id,
-      ...(profile ? { profile } : {}),
+      ...(effectiveProfile ? { profile: effectiveProfile } : {}),
       budget: answers.budget ?? "medium",
       roles: answers.roles ?? {},
     };
@@ -395,15 +423,15 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
 
     const priorDigest = fs.existsSync(targetPath) ? sha256Text(fs.readFileSync(targetPath, "utf8")) : "absent";
     const newBytes = JSON.stringify(draftDoc, null, 2) + "\n";
-    const canonicalProjectPath = fs.existsSync(projectRoot) ? fs.realpathSync(projectRoot) : projectRoot;
+    const canonicalProjectPath = fs.existsSync(effectiveProjectRoot) ? fs.realpathSync(effectiveProjectRoot) : effectiveProjectRoot;
     const planDigest = computePlanDigest({ canonicalProjectPath, targetPath, priorDigest, catalogDigest, newBytes });
 
     const plan = {
       schemaVersion: 1,
       fileKind: "role_config",
       adapterId: adapter.id,
-      profile,
-      scope,
+      profile: effectiveProfile,
+      scope: effectiveScope,
       canonicalProjectPath,
       targetPath,
       priorDigest,
@@ -412,8 +440,8 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
       newBytes,
       planDigest,
     };
-    if (flags.plan) {
-      writeFileAtomic(flags.plan, JSON.stringify(plan, null, 2) + "\n");
+    if (effectivePlanPath) {
+      writeFileAtomic(effectivePlanPath, JSON.stringify(plan, null, 2) + "\n");
     }
     return { status: "PLANNED", cliExit: 0, ...plan };
   }

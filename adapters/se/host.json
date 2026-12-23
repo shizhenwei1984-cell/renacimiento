@@ -3,6 +3,7 @@
   "envOverride": "RENACIMIENTO_SE_BIN",
   "binaryName": "se",
   "appBundleCandidates": [
+    "/Applications/super.engineering.app/Contents/MacOS/se",
     "/Applications/Super Engineering.app/Contents/MacOS/se",
     "/usr/local/bin/se"
   ],
@@ -11,6 +12,7 @@
     "--provider",
     "--model",
     "--reasoning",
+    "--prompt",
     "--notify",
     "--idempotency-key",
     "--worktree",
