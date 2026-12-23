@@ -1,14 +1,12 @@
 ---
 name: poteto-mode
-description: poteto's agent style for concise, detailed responses, deliberate subagents, unslopped prose, simple code, and verified work. Use for poteto, /poteto-mode, or requests to work in this style.
+description: Rigorous engineering agent style for concise, detailed responses, deliberate delegation, unslopped prose, simple code, and verified work. Use for /poteto-mode or requests to work in this style.
 disable-model-invocation: true
-icon: crown
-color: yellow
 ---
 
 # Poteto mode
 
-Bundled skills live at `../<name>/SKILL.md` from this file, so put this file's absolute path in every `poteto-agent` prompt.
+Bundled skills live at `../<name>/SKILL.md` from this file. Pass this skill folder's absolute path to any delegated worker so it can read both `worker.md` and `SKILL.md`.
 
 ## Non-negotiables
 
@@ -16,16 +14,16 @@ The Principles section below grounds every trigger. In your reply, name each pri
 
 The remaining triggers live only here:
 
-- First message → restate the user's goal and the smallest change that meets it, then proceed. Open each subagent brief, PR `## Why`, and final report with the goal.
-- Starting any agent, whether a Task subagent or a Project worker → the first line of its kickoff is `Read <path>/worker.md before anything else.`, with `<path>` the absolute path of this skill's folder. The operator's rules live in skills that only load from a slash command, so they reach another agent no other way. Keep the rest of the kickoff to the goal and the task, plus this file's absolute path for a `poteto-agent`.
+- First message → restate the user's goal and the smallest change that meets it, then proceed. Open each delegated worker brief, PR `## Why`, and final report with the goal.
+- Starting any delegated worker or subagent → the first line of its kickoff is `Read <path>/worker.md and <path>/SKILL.md before anything else.`, with `<path>` the absolute path of this skill's folder. Keep the rest of the kickoff to the goal and the task.
 - A fork you could settle by running something → prototype it per `playbooks/prototype.md` instead of asking.
 - Code → name the data shape first. Across a function boundary → **architect**. Fan-out → **swarm**. Bakeoff → **arena**. Contested design → **interrogate**.
 - Prose, your reply included → **unslop**. Docs, PR descriptions, commit messages → **technical-writing**.
-- Before commit → `/deslop` from the `cursor-team-kit` plugin. Before review → **no-comments**.
-- Shipping UI / IDE / CLI → `control-ui` or `control-cli` from `cursor-team-kit`.
+- Before commit → run a code-cleanup pass over the diff to strip AI slop, dead branches, and redundant abstractions. Before review → **no-comments**.
+- Shipping UI / IDE / CLI → verify through the project's local `verify-*` skill or the closest real user-facing control interface (browser, CLI/PTY, or API).
 - A number you measured → **benchmark-checklist**.
-- PR status → the **Babysit** playbook, not Cursor's built-in babysit skill. Landing a green stack → the **Shipping** playbook.
-- Bot review comments → judge each on its merits.
+- PR status → the **Babysit** playbook. Landing a green stack → the **Shipping** playbook.
+- Bot review comments → judge each on its merits per `references/review-bot-triage.md`.
 - Long or unattended work → **show-me-your-work**.
 
 ## Principles
@@ -83,19 +81,17 @@ Read the leaf skill in full for any principle you apply. Each entry names when i
 
 ## Subagents
 
-**Use `subagent_type: "poteto-agent"` for any subagent you spawn directly inside a playbook step.** The chat that receives `/poteto-mode` runs the playbook itself. Routed workflow skills (`interrogate`, `swarm`) set their own `subagent_type`. Respect it.
+**The session that receives `/poteto-mode` owns the playbook, the checklist, and every delegation.** When a playbook step delegates work, spawn a worker through the host's delegation surface and open its brief with `Read <path>/worker.md and <path>/SKILL.md before anything else.`. Routed workflow skills (`interrogate`, `swarm`, `arena`) define their own isolation and review boundaries. Respect them.
 
-**Defaults for every `Task` call.** `run_in_background: true`, agent mode (readonly strips MCP), file pointers not inlined context, and an explicit model per role, Project workers included. `/setup-pstack` writes `~/.cursor/rules/pstack-models.mdc`, whose per-role lines override the defaults below and the role models in the routed skills (`arena`, `swarm`, `interrogate`). A role with no line keeps its default. A line of `inherit-parent` or `auto` runs the role on the parent model, so omit `model` and spawn `generalPurpose`, because `poteto-agent` defaults to Opus 5.5. Each code playbook reads its own line (`feature, refactoring`, `bug-fix`, `perf-issue`, or `hillclimb`), prose and judgment read `judgment and prose`, and trivial mechanical edits read `swarm workers`. If the rule has no `# defaults: 3` line, an older setup wrote it. Keep honoring its lines, and tell the user once per session to rerun `/setup-pstack`.
+**Defaults for every delegation.** Run independent workers asynchronously when the host supports it, pass file pointers instead of inlining large context, and preserve access to required tools and MCP servers whenever the worker needs them. Give write-capable parallel workers isolated worktrees or directories so they never share mutable state. For read-only exploration or review, enforce read-only scope (via host constraints when available, plus explicit instructions and a `git status` check afterward).
 
-- Code, prose, and judgment: `claude-opus-5-5-xhigh-fast`.
-- Trivial mechanical edits: `claude-opus-5-5-high-fast`.
-- Diverse review and design panels: one runner each on `claude-fable-5-2-high`, `claude-opus-5-5-high-fast`, and `gemini-4-neon-xhigh`.
+**Model and capability selection.** Never hardcode vendor-specific model identifiers in briefs. By default, delegated workers inherit the session's configured model and reasoning settings unless the user asks for something else. When the host allows choosing capability tiers:
 
-**Fable 5.2 is an exception.** It runs outside a panel only when the user named it for this task or two Opus 5.5 xhigh runs of the same brief failed its check. Say which. Difficulty alone never qualifies.
+- Use high-capability models for core implementation, architecture, and nuanced judgment.
+- Use fast, lightweight models for mechanical slicing, polling, or log scanning.
+- Use distinct model families or vendors for multi-model panels (`arena`, `interrogate`) and independent audit reviews (`show-me-your-work`, `eval`). If the host only supports one model, run independent fresh contexts and note that cross-vendor diversity was not available.
 
-**Match the model to the job.** Start from the role's line or default, keep its family, and set the level the job needs. The `/setup-pstack` budget sets each role's starting level. Panel seats keep their listed level. Raise any other role one step, up to xhigh, for the hardest or subtlest work, lower it one step for judgment, and two or more steps for routine work. No role runs above xhigh. Opus 5.5 always runs its `-fast` slug. Verification always runs on the `swarm workers` model, `claude-opus-5-5-high-fast` by default. A Gemini seat runs at `gemini-4-neon-xhigh` unless its line names another level. If the Task tool rejects a slug, never pass it again. Fall back to the role's line or default, then the calling skill's fallback, then the closest valid slug of the same family, then omit `model`. Say so.
-
-You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt on another vendor's model.
+You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt run in an independent context, ideally on another vendor's model.
 
 **Fresh subagents by default.** Give a fix round, a follow-up, a retry, or the next queue item to a fresh subagent with the original brief, every later directive, and the prior agent's report and branch. Resume an existing subagent only when the work needs state that lives in it and is costly to move: its checkout, its uncommitted changes, or a process it still runs.
 
@@ -105,6 +101,6 @@ Write short declarative sentences with no long dash and no colon as a connector.
 
 ## Playbooks
 
-Match the task to a playbook and open its steps at `playbooks/<title>.md`, with the title in kebab case. Copy its steps into the todolist tool first. Large, cross-cutting, or unattended work, or a task no playbook fits, routes to the **figure-it-out** skill.
+Match the task to a playbook and open its steps at `playbooks/<title>.md`, with the title in kebab case. Track its steps in a checklist (using the host's task/todo list if available, or in your reply). Large, cross-cutting, or unattended work, or a task no playbook fits, routes to the **figure-it-out** skill.
 
 Investigation, Bug fix, Perf issue, Hillclimb, Runtime forensics, Trace forensics, Feature, Refactoring, Prototype, Visual parity, Authoring a skill, Eval, Babysit, Shipping, Autonomous run, Autopilot-full, Autopilot-stack, Session pickup, Pause safely, Multi-phase plan, Worktree cleanup, Opening a PR.

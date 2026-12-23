@@ -14,4 +14,4 @@ Keep a finding only if it will still hold in six months, would change what a fut
 
 Present Accepted (problem, proposal, skill), Rejected (reason) and Backlog, and wait for approval before editing any skill.
 
-Never edit a skill under `plugins/cache/`. Before approval, show its destination, `.cursor/skills/<skill>/` or `~/.cursor/skills/<skill>/`. After approval, copy the skill folder there and edit the copy. Never open a PR or push.
+Never edit a read-only installed or cached copy of a skill. Before approval, show the exact destination path in the project's local skills directory or the user's personal skills directory. After approval, copy the skill folder there (if it is not already writable in place) and edit the copy. Never open a PR or push.
