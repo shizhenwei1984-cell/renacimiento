@@ -1,0 +1,31 @@
+{
+	"name": "renacimiento",
+	"displayName": "renacimiento",
+	"version": "0.1.0",
+	"description": "Personal agent skills and workflows built on top of pstack 0.15.51.",
+	"author": {
+		"name": "SHI ZHENWEI"
+	},
+	"homepage": "https://github.com/shizhenwei1984-cell/renacimiento",
+	"repository": "https://github.com/shizhenwei1984-cell/renacimiento",
+	"license": "MIT",
+	"logo": "assets/logo.png",
+	"keywords": [
+		"renacimiento",
+		"pstack",
+		"skills",
+		"workflow",
+		"principles",
+		"agent-style",
+		"subagents"
+	],
+	"category": "developer-tools",
+	"tags": [
+		"workflow",
+		"principles",
+		"review",
+		"planning"
+	],
+	"skills": "./skills/",
+	"agents": "./agents/"
+}
