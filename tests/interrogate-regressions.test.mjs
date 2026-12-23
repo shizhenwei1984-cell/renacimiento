@@ -1728,6 +1728,40 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     const req11 = { kind: "mcp.call", callId: cid11, server: "octopus-collab", tool: "reply_thread", args: { thread_id: r911a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: cid11 };
     j911.recordIssued({ callId: cid11, effectKey: cid11, safety: "unkeyed", requestPayload: req11 });
     assert.equal(cli(["dispatch", "answer", "--run", "r9-att11", "--seat", "a", "--request", "v2-special", "--message", "no"]).status, 3);
+
+    // 5) Bare legacy request ID with numeric suffix (`q-9007199254740992` and `q-42`) records attempt 1, then advances cleanly #2 -> #3 across two refusals!
+    for (const reqId of ["q-9007199254740992", "q-42"]) {
+      const rid = `r10-bare-${reqId}`;
+      const m10 = createFakeOctopusMcp();
+      const ph10 = path.join(t, `ph-${rid}.json`);
+      fs.writeFileSync(ph10, JSON.stringify({ runId: rid, phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+      const r10 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph10]), m10);
+      const r10a = r10.json.ledger.seats.a;
+      relay(cli(["dispatch", "resume", "--run", rid]), {
+        events: [{ payload: { task_id: r10a.taskId, delivery_id: r10a.activeDeliveryId, status: "needs_input", request_id: reqId, question: "q?" } }],
+      });
+      const j10 = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: rid });
+      const bareCid = `oct-reply-${reqId}`;
+      const bareReq = { kind: "mcp.call", callId: bareCid, server: "octopus-collab", tool: "reply_thread", args: { thread_id: r10a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: bareCid };
+      j10.recordIssued({ callId: bareCid, effectKey: bareCid, safety: "unkeyed", requestPayload: bareReq });
+      const bareRel = j10.openRelayStep([bareReq]);
+      // Refusal #1 on bare legacy entry -> records attempt 1
+      assert.equal(
+        cli(
+          ["dispatch", "answer", "--seat", "a", "--request", reqId, "--message", "yes", "--op", bareRel.opId, "--results", "-"],
+          JSON.stringify({ opId: bareRel.opId, stepId: bareRel.stepId, requestDigest: bareRel.requestDigest, results: { [bareCid]: { ok: false, recorded: false } } })
+        ).status,
+        3
+      );
+      // Retry #2 -> emits fresh v2 call (exit 10), then refuse #2
+      const att2 = cli(["dispatch", "answer", "--run", rid, "--seat", "a", "--request", reqId, "--message", "yes"]);
+      assert.equal(att2.status, 10);
+      assert.equal(relay(att2, { ok: false, recorded: false }, ["answer", "--seat", "a", "--request", reqId, "--message", "yes"]).status, 3);
+      // Retry #3 -> MUST emit fresh v2 call #3 (exit 10), NEVER loop on unsafe integer!
+      const att3 = cli(["dispatch", "answer", "--run", rid, "--seat", "a", "--request", reqId, "--message", "yes"]);
+      assert.equal(att3.status, 10);
+      assert.notEqual(att3.json.calls[0].callId, att2.json.calls[0].callId);
+    }
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

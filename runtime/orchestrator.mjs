@@ -1289,15 +1289,23 @@ export async function answerDispatchRequest({
   // 1) On relay continuation, use the exact consumed callId (and infer attempt suffix when present so refusal advances properly).
   // 2) On fresh call, positively match returned pre-upgrade entries via requestSha256 across persisted candidate attempts (retiring bare oct-reply-<req> after refusal).
   let legacyCallId = relayedCallId;
-  if (relayedCallId) {
-    const mAtt = relayedCallId.match(/-(\d+)$/);
-    if (mAtt) {
-      const parsedAtt = Number.parseInt(mAtt[1], 10);
-      if (Number.isInteger(parsedAtt) && parsedAtt >= answerAttempt) {
-        answerAttempt = parsedAtt;
-        ledger.answerAttempts[answerAttemptKey] = answerAttempt;
-        store.saveAtomic(ledger);
+  if (relayedCallId && relayedCallId !== `oct-reply-${nativeRequestId}`) {
+    const legacyAttemptPrefixes = [
+      `oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-`,
+      `oct-reply-${nativeRequestId}-`,
+    ];
+    for (const pfx of legacyAttemptPrefixes) {
+      if (!relayedCallId.startsWith(pfx)) continue;
+      const suffix = relayedCallId.slice(pfx.length);
+      if (/^[1-9]\d{0,9}$/.test(suffix)) {
+        const parsedAtt = Number(suffix);
+        if (Number.isSafeInteger(parsedAtt) && parsedAtt >= answerAttempt) {
+          answerAttempt = parsedAtt;
+          ledger.answerAttempts[answerAttemptKey] = answerAttempt;
+          store.saveAtomic(ledger);
+        }
       }
+      break;
     }
   }
   const jDoc = journal.load();
