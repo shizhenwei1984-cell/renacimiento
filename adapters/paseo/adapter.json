@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 2,
+  "id": "paseo",
+  "displayName": "Paseo",
+  "version": "0.2.0",
+  "defaultPrefix": "paseo-",
+  "driverEntry": "./driver.mjs",
+  "distributionMode": "server_verified",
+  "allowUserDefaultRoles": true,
+  "setupSkill": "./skills/setup/SKILL.md",
+  "docs": {
+    "dispatch": "./docs/dispatch.md",
+    "roleConfig": "./docs/role-config.md",
+    "runtime": "./docs/runtime.md"
+  },
+  "detection": {
+    "rules": [
+      {
+        "route": "attached_mcp",
+        "tier": "session_mcp",
+        "mcpRequiredTools": ["create_workspace", "create_agent", "list_pending_permissions"],
+        "autoBindAllowed": true
+      },
+      {
+        "route": "external_cli",
+        "tier": "session_env",
+        "autoBindAllowed": false
+      }
+    ]
+  },
+  "extensions": {
+    "transport": "paseo-mcp-or-cli",
+    "supportsInPlacePermissions": true
+  }
+}
