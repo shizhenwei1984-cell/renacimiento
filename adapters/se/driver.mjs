@@ -1,9 +1,20 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 function loadHostConfig(adapterDir) {
   const file = path.join(adapterDir, "host.json");
   return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function canonicalWorktreePath(worktreePath) {
+  if (!worktreePath) return worktreePath;
+  const resolved = path.resolve(worktreePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 function findOnPath(binName) {
@@ -27,7 +38,11 @@ function resolveSeBin(hostCfg, overrideBin = null) {
   const binName = hostCfg.binaryName || "se";
   const onPath = findOnPath(binName);
   if (onPath) return binName;
-  for (const cand of hostCfg.appBundleCandidates ?? []) {
+  const candidates = [
+    path.join(os.homedir(), ".super.engineering", "bin", binName),
+    ...(hostCfg.appBundleCandidates ?? []),
+  ];
+  for (const cand of candidates) {
     try {
       fs.accessSync(cand, fs.constants.X_OK);
       if (fs.statSync(cand).isFile()) return cand;
@@ -75,10 +90,11 @@ export function createDriver({ adapterDir, manifest }) {
       }
 
       const bin = resolveSeBin(hostCfg, seBin);
-      const [ver, status, help] = await Promise.all([
+      const [ver, status, help, caps] = await Promise.all([
         hostPort.process.run({ callId: "se-version", file: bin, args: ["--version"], cwd: workspaceRoot, safety: "read" }),
         hostPort.process.run({ callId: "se-status", file: bin, args: ["status", "--json"], cwd: workspaceRoot, safety: "read" }),
         hostPort.process.run({ callId: "se-team-help", file: bin, args: ["team", "run", "--help"], cwd: workspaceRoot, safety: "read" }),
+        hostPort.process.run({ callId: "se-layout-caps", file: bin, args: ["layout", "capabilities", "--output", "json"], cwd: workspaceRoot, safety: "read" }),
       ]);
 
       const helpText = `${help.stdout}\n${help.stderr}`;
@@ -89,8 +105,16 @@ export function createDriver({ adapterDir, manifest }) {
       } catch {
         statusJson = {};
       }
+      let capsJson = {};
+      try {
+        capsJson = JSON.parse(caps.stdout);
+      } catch {
+        capsJson = {};
+      }
+      const capsResp = capsJson.response ?? capsJson;
+      const teamRunsAllowed = caps.exitCode === 0 && typeof capsResp.team_runs === "boolean" ? capsResp.team_runs : true;
 
-      const flagsVerified = ver.exitCode === 0 && help.exitCode === 0 && missingFlags.length === 0;
+      const flagsVerified = ver.exitCode === 0 && help.exitCode === 0 && missingFlags.length === 0 && teamRunsAllowed;
       const sessionOwnershipProven = status.exitCode === 0 && statusJson.ok === true;
 
       return {
@@ -100,6 +124,8 @@ export function createDriver({ adapterDir, manifest }) {
         route,
         workspaceRoot,
         version: ver.stdout.trim(),
+        apiVersion: statusJson.api_version ?? null,
+        teamRunsEnabled: teamRunsAllowed,
         flagsVerified,
         missingFlags,
         sessionOwnershipProven,
@@ -204,6 +230,7 @@ export function createDriver({ adapterDir, manifest }) {
       fs.mkdirSync(briefsDir, { recursive: true });
 
       const bin = resolveSeBin(hostCfg, seBin);
+      const canonWorktree = canonicalWorktreePath(worktree);
       const args = [
         "team",
         "run",
@@ -212,7 +239,7 @@ export function createDriver({ adapterDir, manifest }) {
         "--idempotency-key",
         effectKey,
         "--worktree",
-        worktree,
+        canonWorktree,
         "--output",
         "json",
       ];
@@ -226,7 +253,7 @@ export function createDriver({ adapterDir, manifest }) {
           baseGoal,
           "",
           `External brief copy: ${promptFile}`,
-          `When finished, report via \`se team report --run <RUN_ID> --role ${seat.seatId} --status done|failed --summary "<one paragraph>" --result-file ${reportFile}\`.`,
+          `Pass --result-file ${reportFile} when calling se team report.`,
         ].join("\n");
         fs.writeFileSync(promptFile, `${promptText}\n`, "utf8");
         reportBySeat.set(seat.seatId, reportFile);
@@ -238,12 +265,12 @@ export function createDriver({ adapterDir, manifest }) {
         args.push("--prompt", promptText);
       }
 
-      // Key supplied, replay safety unkeyed until P3 proves post-completion retention
+      // Key supplied; active & post-cancel replay verified on live SE api=46, kept unkeyed until post-restart retention is proven
       const res = await hostPort.process.run({
         callId: `se-team-run-${effectKey}`,
         file: bin,
         args,
-        cwd: worktree,
+        cwd: canonWorktree,
         safety: "unkeyed",
       });
 
@@ -251,7 +278,7 @@ export function createDriver({ adapterDir, manifest }) {
         return {
           status: "BLOCKED",
           code: "HOST_UNAVAILABLE",
-          reason: `se team run failed with exit ${res.exitCode}: ${res.stderr.trim()}`,
+          reason: `se team run failed with exit ${res.exitCode}: ${(res.stderr || res.stdout).trim()}`,
         };
       }
 
@@ -262,7 +289,19 @@ export function createDriver({ adapterDir, manifest }) {
         return { status: "BLOCKED", code: "HOST_RESPONSE_INVALID", reason: `Invalid SE JSON: ${err.message}` };
       }
 
-      const returnedByLabel = new Map((parsed.members ?? []).map((m) => [m.label, m]));
+      if (parsed.kind === "cli_error") {
+        return {
+          status: "BLOCKED",
+          code: parsed.error?.code === "idempotency_conflict" ? "ADMISSION_MISMATCH" : "HOST_UNAVAILABLE",
+          reason: parsed.error?.message ?? "se team run returned cli_error",
+        };
+      }
+
+      const runObj = parsed.response?.run ?? parsed;
+      const teamId = runObj.id ?? parsed.teamId ?? null;
+      const idempotentReplay = parsed.response?.idempotent_replay === true;
+      const roleList = Array.isArray(runObj.roles) ? runObj.roles : Array.isArray(parsed.members) ? parsed.members : [];
+      const returnedByLabel = new Map(roleList.map((m) => [m.label, m]));
       const admissions = orderedSeats.map((seat) => {
         const m = returnedByLabel.get(seat.seatId);
         if (!m) {
@@ -278,9 +317,10 @@ export function createDriver({ adapterDir, manifest }) {
           seatId: seat.seatId,
           admitted: true,
           accepted: true,
-          taskId: m.id ?? `${parsed.teamId}:${seat.seatId}`,
-          deliveryId: parsed.teamId ?? effectKey,
-          workingDirectory: worktree,
+          deduplicated: idempotentReplay,
+          taskId: m.stable_target_id ?? m.id ?? `${teamId}:${seat.seatId}`,
+          deliveryId: teamId ?? effectKey,
+          workingDirectory: runObj.worktree_path ?? canonWorktree,
           effectiveAuthority: seat.authority ?? "write_isolated",
           effectiveModel: m.model ?? seat.model ?? null,
           reportFile: reportBySeat.get(seat.seatId),
@@ -291,7 +331,8 @@ export function createDriver({ adapterDir, manifest }) {
       return {
         commandCount: 1,
         groupKey: effectKey,
-        teamId: parsed.teamId ?? null,
+        teamId,
+        idempotentReplay,
         admissions,
       };
     },
@@ -300,19 +341,96 @@ export function createDriver({ adapterDir, manifest }) {
       return { ok: true, seatId, nativeRequestId };
     },
 
-    async cancelSeat({ taskId, hostPort = null }) {
+    async cancelSeat({ taskId, attempt = 1, workspaceRoot = process.cwd(), hostPort = null, seBin = null }) {
       if (!hostPort) return { ok: true, taskId, cancelled: true };
-      return {
-        ok: false,
-        supported: false,
-        taskId,
-        code: "HOST_CAPABILITY_MISSING",
-        reason: "SE per-seat cancel (`se agent stop` / `se team cancel`) remains fail-closed until live daemon response envelope is verified",
-      };
+      const bin = resolveSeBin(hostCfg, seBin);
+      const canonWorktree = canonicalWorktreePath(workspaceRoot);
+      const target = String(taskId).startsWith("id:") || String(taskId).startsWith("label:") ? String(taskId) : `id:${taskId}`;
+      const res = await hostPort.process.run({
+        callId: `se-agent-stop-${taskId}-${attempt}`,
+        file: bin,
+        args: ["agent", "stop", "--to", target, "--worktree", canonWorktree, "--output", "json"],
+        cwd: canonWorktree,
+        safety: "keyed",
+      });
+      if (res.exitCode !== 0) {
+        return {
+          ok: false,
+          taskId,
+          cancelled: false,
+          code: "HOST_UNAVAILABLE",
+          reason: `se agent stop failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+        };
+      }
+      try {
+        const parsed = JSON.parse(res.stdout);
+        const targets = parsed.response?.targets ?? [];
+        const matched = targets.length > 0 && targets.every((t) => t.ok === true);
+        if (!matched) {
+          return {
+            ok: false,
+            taskId,
+            cancelled: false,
+            code: "HOST_UNAVAILABLE",
+            reason: parsed.error?.message ?? "se agent stop did not confirm ok=true",
+          };
+        }
+        return { ok: true, taskId, cancelled: true };
+      } catch (err) {
+        return {
+          ok: false,
+          taskId,
+          cancelled: false,
+          code: "HOST_RESPONSE_INVALID",
+          reason: `Invalid se agent stop JSON: ${err.message}`,
+        };
+      }
     },
 
-    async reconcile({ taskIds = [] }) {
-      return taskIds.map((taskId) => ({ type: "SEAT_OBSERVED", taskId, nativeStatus: "running" }));
+    async reconcile({ taskIds = [], teamId = null, workspaceRoot = process.cwd(), hostPort = null, seBin = null } = {}) {
+      if (!hostPort || !teamId) {
+        return taskIds.map((taskId) => ({ type: "SEAT_OBSERVED", taskId, nativeStatus: "running" }));
+      }
+      const bin = resolveSeBin(hostCfg, seBin);
+      const canonWorktree = canonicalWorktreePath(workspaceRoot);
+      const res = await hostPort.process.run({
+        callId: `se-team-status-${teamId}`,
+        file: bin,
+        args: ["team", "status", "--run", teamId, "--worktree", canonWorktree, "--output", "json"],
+        cwd: canonWorktree,
+        safety: "read",
+      });
+      if (res.exitCode !== 0) return [];
+      let parsed;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch {
+        return [];
+      }
+      const runObj = parsed.response?.run;
+      if (!runObj || !Array.isArray(runObj.roles)) return [];
+      const runCancelled = runObj.state === "Cancelled";
+      return runObj.roles.map((r) => {
+        const st = String(r.state ?? "").toLowerCase();
+        const nativeStatus = runCancelled
+          ? "cancelled"
+          : st === "done" || st === "completed" || st === "reported"
+            ? "done"
+            : st === "failed" || st === "error"
+              ? "failed"
+              : st === "cancelled"
+                ? "cancelled"
+                : "running";
+        return {
+          type: "SEAT_OBSERVED",
+          seatId: r.label ?? null,
+          taskId: r.stable_target_id ?? null,
+          deliveryId: runObj.id ?? teamId,
+          nativeStatus,
+          rawOutput: typeof r.report === "string" ? r.report : r.report?.summary ?? null,
+          report: r.report ?? null,
+        };
+      });
     },
 
     async reconcileUncertainEffect({ effectKey, workspaceRoot = process.cwd(), hostPort = null, seBin = null }) {
@@ -320,17 +438,19 @@ export function createDriver({ adapterDir, manifest }) {
         return { effectKey, proof: "unverifiable", correlationProof: "unverifiable_cli_exit" };
       }
       const bin = resolveSeBin(hostCfg, seBin);
+      const canonWorktree = canonicalWorktreePath(workspaceRoot);
       const res = await hostPort.process.run({
         callId: `se-team-list-${effectKey}`,
         file: bin,
-        args: ["team", "list", "--output", "json"],
-        cwd: workspaceRoot,
+        args: ["team", "list", "--worktree", canonWorktree, "--output", "json"],
+        cwd: canonWorktree,
         safety: "read",
       });
       if (res.exitCode === 0) {
         try {
           const list = JSON.parse(res.stdout);
-          const found = (list.teams ?? []).find((t) => t.idempotencyKey === effectKey);
+          const runs = list.response?.runs ?? list.teams ?? [];
+          const found = runs.find((t) => (t.idempotency_key ?? t.idempotencyKey) === effectKey);
           if (found) return { effectKey, proof: "found", team: found };
         } catch {
           // fall through
@@ -358,11 +478,29 @@ export function createDriver({ adapterDir, manifest }) {
         const parsed = JSON.parse(res.stdout);
         const peers = {};
         for (const p of parsed.providers ?? []) {
-          peers[p.id] = {
+          if (p.enabled === false) continue;
+          const key = p.provider_key ?? p.id;
+          if (!key) continue;
+          const rawModels = Array.isArray(p.models) ? p.models : [];
+          const modelIds = rawModels
+            .map((m) => (typeof m === "string" ? m : m?.id ?? null))
+            .filter(Boolean);
+          const effortSet = new Set();
+          for (const e of p.supported_reasoning_efforts ?? p.reasoningLevels ?? []) {
+            if (typeof e === "string" && e) effortSet.add(e);
+          }
+          for (const m of rawModels) {
+            if (m && typeof m === "object" && Array.isArray(m.supported_reasoning_efforts)) {
+              for (const e of m.supported_reasoning_efforts) {
+                if (typeof e === "string" && e) effortSet.add(e);
+              }
+            }
+          }
+          peers[key] = {
             vendor: p.vendor ?? null,
             modelPolicy: "advertised",
-            models: p.models ?? [],
-            effortLadder: p.reasoningLevels ?? ["low", "medium", "high"],
+            models: modelIds,
+            effortLadder: [...effortSet],
             optionKey: "reasoning",
           };
         }

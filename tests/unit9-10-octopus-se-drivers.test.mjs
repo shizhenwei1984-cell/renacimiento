@@ -312,3 +312,90 @@ test("U9-3: setup plan --op preserves pinned --project and --plan across Octopus
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("U10-2: live-calibrated SE driver parses api=46 envelopes (chat providers, team run/list/status, agent stop) and canonicalizes worktree", async () => {
+  const fakeSeBin = path.join(REPO_ROOT, "tests", "fakes", "se", "fake-se.mjs");
+  const se = await runtime.loadAdapter(REPO_ROOT, "se");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rn-u10-live-cal-"));
+  try {
+    const realWorkDir = path.join(tmp, "real-proj");
+    const linkWorkDir = path.join(tmp, "link-proj");
+    const runDir = path.join(tmp, "ext-run");
+    fs.mkdirSync(realWorkDir, { recursive: true });
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.symlinkSync(realWorkDir, linkWorkDir);
+
+    const journal = new runtime.HostOperationJournal({ stateRoot: runDir, scopeKind: "run", scopeId: "r-se-cal" });
+    journal.init({ adapterId: "se", route: "host_cli", command: "dispatch.start" });
+    const hostPort = runtime.createJournaledHostPort({
+      journal,
+      projectRoot: realWorkDir,
+      hostProcessEnv: se.manifest.hostProcessEnv,
+      sourceEnv: { ...process.env, RENACIMIENTO_SE_BIN: fakeSeBin },
+    });
+
+    // fetchCatalog: skips enabled=false, reads provider_key, object models[].id, and supported_reasoning_efforts
+    const cat = await se.driver.setup.fetchCatalog({ projectRoot: realWorkDir, hostPort, seBin: fakeSeBin });
+    assert.deepEqual(Object.keys(cat.peers).sort(), ["codex", "devin"]);
+    assert.deepEqual(cat.peers.codex.models, ["m1", "m2"]);
+    assert.equal(cat.peers.disabled_provider, undefined);
+
+    // launchGroup via symlink path -> canonicalized via realpathSync, parses response.run.roles[].stable_target_id
+    const launched = await se.driver.launchGroup({
+      effectKey: "eff-cal-1",
+      orderedSeats: [{ seatId: "s1", provider: "codex", model: "m1", reasoning: "high" }],
+      placement: "shared",
+      authorization: { kind: "explicit_user_request", quote: "run se probe" },
+      runStorageDir: runDir,
+      worktree: linkWorkDir,
+      hostPort,
+      seBin: fakeSeBin,
+    });
+    assert.equal(launched.teamId, "team-eff-cal-1");
+    assert.equal(launched.admissions[0].taskId, "chat:codex-fake-1");
+    assert.equal(launched.admissions[0].workingDirectory, fs.realpathSync(realWorkDir));
+
+    // reconcile via se team status --run --worktree
+    const obs = await se.driver.reconcile({
+      taskIds: ["chat:codex-fake-1"],
+      teamId: launched.teamId,
+      workspaceRoot: linkWorkDir,
+      hostPort,
+      seBin: fakeSeBin,
+    });
+    assert.equal(obs.length, 1);
+    assert.equal(obs[0].seatId, "s1");
+    assert.equal(obs[0].taskId, "chat:codex-1");
+    assert.equal(obs[0].nativeStatus, "running");
+
+    // cancelSeat via se agent stop --to id:<stable_target_id>
+    const cancelled = await se.driver.cancelSeat({
+      taskId: "chat:codex-fake-1",
+      workspaceRoot: linkWorkDir,
+      hostPort,
+      seBin: fakeSeBin,
+    });
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.cancelled, true);
+
+    // reconcileUncertainEffect via se team list --worktree <realpath>
+    const jFound = new runtime.HostOperationJournal({ stateRoot: runDir, scopeKind: "run", scopeId: "r-se-found" });
+    jFound.init({ adapterId: "se", route: "host_cli", command: "dispatch.resume" });
+    const hpFound = runtime.createJournaledHostPort({
+      journal: jFound,
+      projectRoot: realWorkDir,
+      hostProcessEnv: [...se.manifest.hostProcessEnv, "FAKE_FAULT", "FAKE_FOUND_KEY"],
+      sourceEnv: { ...process.env, RENACIMIENTO_SE_BIN: fakeSeBin, FAKE_FAULT: "found-key", FAKE_FOUND_KEY: "eff-lost-1" },
+    });
+    const rec = await se.driver.reconcileUncertainEffect({
+      effectKey: "eff-lost-1",
+      workspaceRoot: linkWorkDir,
+      hostPort: hpFound,
+      seBin: fakeSeBin,
+    });
+    assert.equal(rec.proof, "found");
+    assert.equal(rec.team.id, "run-found-1");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

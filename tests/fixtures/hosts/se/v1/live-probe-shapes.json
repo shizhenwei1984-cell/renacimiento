@@ -1,0 +1,86 @@
+{
+  "recordedAt": "2026-12-23",
+  "hostApp": "/Applications/super.engineering.app",
+  "binaryVersion": "super.engineering-cli 95a6731762fbe5bbd1d493a51ab6480743633b5a api=46 watch=7 hooks=15 history=3 git=11",
+  "cliInstallPath": "~/.super.engineering/bin/se",
+  "status": {
+    "requiredTopLevelKeys": ["ok", "api_version", "app_version", "cli_install_path", "instance"]
+  },
+  "layout_capabilities": {
+    "kind": "layout_capabilities",
+    "responseKeys": ["team_runs", "team_runs_read", "layout_orchestration", "terminal_sessions", "providers"]
+  },
+  "chat_providers": {
+    "requiredTopLevelKeys": ["providers"],
+    "providerKeys": [
+      "provider_key",
+      "display_name",
+      "enabled",
+      "models",
+      "supported_reasoning_efforts",
+      "supported_permission_modes",
+      "permission_mode_labels"
+    ],
+    "modelItemKeys": ["id", "label", "supported_reasoning_efforts"]
+  },
+  "team_run": {
+    "kind": "team_run",
+    "responseRunKeys": [
+      "id",
+      "worktree_path",
+      "created_by",
+      "roles",
+      "fan_in",
+      "fan_in_notified",
+      "state",
+      "idempotency_key"
+    ],
+    "roleKeys": [
+      "label",
+      "provider_key",
+      "model",
+      "reasoning_effort",
+      "prompt",
+      "stable_target_id",
+      "state",
+      "report",
+      "nudged"
+    ],
+    "replayResponseKey": "idempotent_replay",
+    "conflictErrorCode": "idempotency_conflict"
+  },
+  "team_list": {
+    "kind": "team_runs",
+    "requiresWorktree": true,
+    "requiresRealpathWorktree": true,
+    "responseKeys": ["runs"]
+  },
+  "team_status": {
+    "kind": "team_run",
+    "responseKeys": ["run", "synthesis"]
+  },
+  "team_cancel": {
+    "kind": "team_run",
+    "cancelledState": "Cancelled"
+  },
+  "agent_stop": {
+    "kind": "agent_stop",
+    "targetKeys": ["ok", "target"]
+  },
+  "observedChildSessionEnvKeys": {
+    "nonSecret": [
+      "SUPER_ENGINEERING_ENV",
+      "SUPER_ENGINEERING_HOOK_VERSION",
+      "SUPER_ENGINEERING_INSTANCE_ID",
+      "SUPER_ENGINEERING_LOCAL_API_SOCKET",
+      "SUPER_ENGINEERING_MANAGED_AGENT",
+      "SUPER_ENGINEERING_ROOT_PATH",
+      "SUPER_ENGINEERING_TERMINAL_ID",
+      "SUPER_ENGINEERING_WORKSPACE_NAME",
+      "SUPER_ENGINEERING_WORKSPACE_PATH",
+      "SUPER_ENGINEERING_WORKTREE_PATH"
+    ],
+    "sessionCapability": ["SUPER_ENGINEERING_LOCAL_API_SESSION_CAPABILITY"],
+    "legacyAliasPrefix": "SUPERCONDUCTOR_"
+  }
+}
