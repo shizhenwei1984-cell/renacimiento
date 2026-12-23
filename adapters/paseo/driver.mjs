@@ -1,5 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+function probeLocalServer(binName, envVar, env = process.env) {
+  const bin = env[envVar] || binName;
+  const res = spawnSync(bin, ["--version"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  if (res.error || res.status !== 0) {
+    return { ok: false, reason: `Local server "${bin}" not reachable or failed --version` };
+  }
+  return { ok: true, version: res.stdout.trim() };
+}
 
 export function createDriver({ manifest }) {
   return {
@@ -193,8 +203,17 @@ export function createDriver({ manifest }) {
     },
 
     distribution: {
-      async attach({ dataRoot, targetDir, bundleRoot, bundleRevision }) {
-        // Verify local worker-visible readability; unproven visibility fails closed SERVER_VISIBILITY_UNPROVEN (exit 3)
+      async attach({ dataRoot, targetDir, bundleRoot, bundleRevision, env = process.env }) {
+        // Require live local Paseo server proof AND worker-visible target readability (C13)
+        const srv = probeLocalServer("paseo", "PASEO_SERVER_BIN", env);
+        if (!srv.ok) {
+          return {
+            status: "BLOCKED",
+            code: "SERVER_VISIBILITY_UNPROVEN",
+            cliExit: 3,
+            reason: `Cannot verify Paseo server visibility: ${srv.reason}`,
+          };
+        }
         if (!targetDir || !fs.existsSync(targetDir)) {
           return {
             status: "BLOCKED",
@@ -220,13 +239,14 @@ export function createDriver({ manifest }) {
           schemaVersion: 2,
           adapterId: "paseo",
           mode: "server_verified",
+          serverVersion: srv.version,
           targetDir: path.resolve(targetDir),
           bundleRoot,
           bundleRevision,
           verifiedAt: new Date().toISOString(),
         };
         fs.writeFileSync(regFile, JSON.stringify(record, null, 2) + "\n", "utf8");
-        return { status: "VERIFIED", registrationFile: regFile };
+        return { status: "VERIFIED", registrationFile: regFile, serverVersion: srv.version };
       },
     },
   };

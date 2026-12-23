@@ -1,7 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 
 const EARLY_THREAD_RE = /Thread\s+([a-zA-Z0-9_-]+)/;
+
+function probeLocalServer(binName, envVar, env = process.env) {
+  const bin = env[envVar] || binName;
+  const res = spawnSync(bin, ["--version"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  if (res.error || res.status !== 0) {
+    return { ok: false, reason: `Local server "${bin}" not reachable or failed --version` };
+  }
+  return { ok: true, version: res.stdout.trim() };
+}
 
 export function createDriver({ manifest }) {
   return {
@@ -55,15 +65,31 @@ export function createDriver({ manifest }) {
           ...overrides,
         };
       }
+      // Probe MCP tool inventory live instead of hardcoding sessionOwnershipProven=true (C08)
+      const inv = await hostPort.mcp.listTools({ callId: "t3-list-tools", server: "t3-code" });
+      const tools = new Set(inv?.tools ?? []);
+      const ok = tools.has("delegate_task") || tools.has("t3_thread_launch");
       return {
         adapterId: manifest.id,
         adapterVersion: manifest.version,
         activeSurface: "mcp",
         route,
         workspaceRoot,
-        sessionOwnershipProven: true,
+        sessionOwnershipProven: ok,
         isolationEnforced: false,
-        snapshotMaterialized: true,
+        snapshotMaterialized: ok,
+        writeIsolatedSupported: ok,
+        writeSharedSupported: ok,
+        sourceTransferCleanHead: ok,
+        sourceTransferDirtyVerified: false,
+        artifactReturnFiles: ok,
+        artifactReturnGitPatch: ok,
+        freshContextSupported: ok,
+        readOnlyPreventive: false,
+        canSuppressBlindedMetadata: false,
+        skillSuppressionProven: false,
+        rawFileOpenTranscript: false,
+        scopedTranscriptSummary: ok,
         ...overrides,
       };
     },
@@ -195,7 +221,17 @@ export function createDriver({ manifest }) {
     },
 
     distribution: {
-      async attach({ dataRoot, targetDir, bundleRoot, bundleRevision }) {
+      async attach({ dataRoot, targetDir, bundleRoot, bundleRevision, env = process.env }) {
+        // Require live local T3 server proof AND worker-visible readability (C13)
+        const srv = probeLocalServer("t3", "T3_SERVER_BIN", env);
+        if (!srv.ok) {
+          return {
+            status: "BLOCKED",
+            code: "SERVER_VISIBILITY_UNPROVEN",
+            cliExit: 3,
+            reason: `Cannot verify T3 Code server visibility: ${srv.reason}`,
+          };
+        }
         if (!targetDir || !fs.existsSync(targetDir)) {
           return {
             status: "BLOCKED",
@@ -214,6 +250,7 @@ export function createDriver({ manifest }) {
               schemaVersion: 2,
               adapterId: "t3-code",
               mode: "server_verified",
+              serverVersion: srv.version,
               targetDir: path.resolve(targetDir),
               bundleRoot,
               bundleRevision,
@@ -224,7 +261,7 @@ export function createDriver({ manifest }) {
           ) + "\n",
           "utf8"
         );
-        return { status: "VERIFIED", registrationFile: regFile };
+        return { status: "VERIFIED", registrationFile: regFile, serverVersion: srv.version };
       },
     },
   };

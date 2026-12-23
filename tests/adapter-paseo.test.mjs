@@ -74,17 +74,35 @@ test("U12-1: Paseo auto-discovered via qualified MCP tool signature, enforces wo
     assert.equal(okDeny.ok, true);
     assert.equal(okDeny.newDeliveryId, null); // preserves existing subscription/delivery!
 
-    // server_verified attachment checks local target readability without duplicating 59 skills
-    const inst = await installDistribution({
+    // server_verified attachment fails closed with SERVER_VISIBILITY_UNPROVEN when no Paseo server is reachable
+    const blockedInst = await installDistribution({
       repoRoot: REPO_ROOT,
-      targetDir: path.join(tmp, "skills-root"),
-      dataRoot: path.join(tmp, "data"),
+      targetDir: path.join(tmp, "skills-blocked"),
+      dataRoot: path.join(tmp, "data-blocked"),
       prefix: "rn-",
       attach: ["paseo"],
     });
-    assert.equal(inst.status, "INSTALLED");
-    assert.equal(inst.skillCount, 59);
-    assert.equal(inst.attachments[0].status, "VERIFIED");
+    assert.equal(blockedInst.status, "BLOCKED");
+    assert.equal(blockedInst.code, "SERVER_VISIBILITY_UNPROVEN");
+
+    // With reachable local fake Paseo server binary, attachment verifies cleanly without duplicating 59 skills
+    const prevBin = process.env.PASEO_SERVER_BIN;
+    process.env.PASEO_SERVER_BIN = path.join(REPO_ROOT, "tests", "fakes", "paseo", "fake-paseo.mjs");
+    try {
+      const inst = await installDistribution({
+        repoRoot: REPO_ROOT,
+        targetDir: path.join(tmp, "skills-root"),
+        dataRoot: path.join(tmp, "data"),
+        prefix: "rn-",
+        attach: ["paseo"],
+      });
+      assert.equal(inst.status, "INSTALLED");
+      assert.equal(inst.skillCount, 59);
+      assert.equal(inst.attachments[0].status, "VERIFIED");
+    } finally {
+      if (prevBin === undefined) delete process.env.PASEO_SERVER_BIN;
+      else process.env.PASEO_SERVER_BIN = prevBin;
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

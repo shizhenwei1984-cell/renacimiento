@@ -47,13 +47,26 @@ export function digestRequest(payload) {
  * Universal journaled host-operation store for dispatch, setup, and doctor --host.
  * Persists intent BEFORE the first external call and enforces single-consumer exit-10 relay results.
  */
+const SAFE_SCOPE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
 export class HostOperationJournal {
   constructor({ stateRoot = resolveStateRoot(), scopeKind = "op", scopeId }) {
+    if (typeof scopeId !== "string" || !SAFE_SCOPE_ID_RE.test(scopeId) || scopeId.includes("..")) {
+      const err = new Error(`Invalid scopeId "${scopeId}"`);
+      err.code = "INVALID_NAME_COMPONENT";
+      throw err;
+    }
     this.stateRoot = path.resolve(stateRoot);
     this.scopeKind = scopeKind;
     this.scopeId = scopeId;
     const sub = scopeKind === "run" ? "run-journals" : "ops";
     this.dir = path.join(this.stateRoot, sub, scopeId);
+    const rel = path.relative(this.stateRoot, this.dir);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      const err = new Error(`Journal dir escapes stateRoot: ${this.dir}`);
+      err.code = "INVALID_NAME_COMPONENT";
+      throw err;
+    }
     this.journalPath = path.join(this.dir, "journal.json");
     this.lockPath = path.join(this.dir, ".journal.lock");
   }

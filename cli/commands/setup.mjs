@@ -2,14 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { validateNameComponent } from "../../distribution/safety.mjs";
 import { resolveActiveAde } from "../../runtime/ade-resolver.mjs";
 import { normalizeCatalog } from "../../runtime/catalog.mjs";
 import { loadAdapter } from "../../runtime/discovery.mjs";
-import { resolveConfigRoot, resolveStateRoot } from "../../runtime/ledger-store.mjs";
 import { HostOperationJournal } from "../../runtime/host-op.mjs";
 import { HostCallPendingError, createJournaledHostPort } from "../../runtime/host-port.mjs";
+import { resolveConfigRoot, resolveStateRoot } from "../../runtime/ledger-store.mjs";
 import { withFileLock, writeFileAtomic } from "../../runtime/refs.mjs";
-import { resolveRoleConfig, validateRoleDocument } from "../../runtime/roles.mjs";
+import { planRoleBindings, resolveRoleConfig, validateRoleDocument } from "../../runtime/roles.mjs";
 import { commitTrust, computeReviewDigest, previewTrust } from "../../runtime/trust.mjs";
 import { parseMcpInventoryFlag } from "./resolve-ade.mjs";
 
@@ -29,6 +30,63 @@ function computePlanDigest({ canonicalProjectPath, targetPath, priorDigest, cata
   );
 }
 
+function realpathDeepestAncestor(p) {
+  const abs = path.resolve(p);
+  if (fs.existsSync(abs)) {
+    try {
+      return fs.realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  let cur = abs;
+  const suffix = [];
+  while (!fs.existsSync(cur) && path.dirname(cur) !== cur) {
+    suffix.unshift(path.basename(cur));
+    cur = path.dirname(cur);
+  }
+  if (fs.existsSync(cur)) {
+    return path.join(fs.realpathSync(cur), ...suffix);
+  }
+  return abs;
+}
+
+/**
+ * Checks that neither targetPath nor any ancestor inside baseRoot is a symlink, and targetPath stays contained (C02).
+ */
+function assertContainedNoSymlinkPath(baseRoot, targetPath) {
+  const realBase = realpathDeepestAncestor(baseRoot);
+  const absBase = path.resolve(baseRoot);
+  const absTarget = path.resolve(targetPath);
+  let rel = path.relative(absBase, absTarget);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    const normTarget = realpathDeepestAncestor(absTarget);
+    rel = path.relative(realBase, normTarget);
+  }
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return { ok: false, code: "INVALID_NAME_COMPONENT", cliExit: 4, reason: `Target "${targetPath}" escapes root "${baseRoot}"` };
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = realBase;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (fs.existsSync(cur) || isSymlink(cur)) {
+      if (isSymlink(cur)) {
+        return { ok: false, code: "SYMLINK_COLLISION", cliExit: 4, reason: `Refused symlink along path: ${cur}` };
+      }
+    }
+  }
+  return { ok: true, resolvedTarget: cur };
+}
+
+function isSymlink(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 function targetRoleFilePath({ adapterId, scope, projectRoot, configRoot, profile }) {
   const suffix = profile ? `${adapterId}.${profile}` : adapterId;
   if (scope === "user") {
@@ -44,6 +102,12 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
   const scope = flags.scope ?? "project";
   const profile = flags.profile ?? null;
 
+  // Validate --profile grammar upfront before ANY path construction (C02)
+  if (profile !== null) {
+    const profCheck = validateNameComponent(profile, { allowEmpty: false, label: "profile" });
+    if (!profCheck.ok) return { status: "REFUSED", cliExit: 4, ...profCheck };
+  }
+
   if (subcommand === "trust") {
     const fileKind = flags["file-kind"] ?? (flags.file?.endsWith("ade.json") ? "ade_default" : "role_config");
     const filePath = path.resolve(
@@ -52,7 +116,23 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
           ? path.join(projectRoot, ".renacimiento", "ade.json")
           : targetRoleFilePath({ adapterId: flags.adapter ?? "se", scope: "project", projectRoot, configRoot, profile }))
     );
-    const adapterId = flags.adapter ?? null;
+    const contain = assertContainedNoSymlinkPath(projectRoot, filePath);
+    if (!contain.ok) return { status: "REFUSED", ...contain };
+
+    // Infer adapterId from ade.json / role config when --adapter is omitted (C21)
+    let adapterId = flags.adapter ?? null;
+    if (!adapterId && fs.existsSync(filePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        adapterId = fileKind === "ade_default" ? parsed.defaultAdapter ?? null : parsed.adapterId ?? null;
+      } catch (err) {
+        return { status: "BLOCKED", code: "INVALID_ROLE_CONFIG", cliExit: 3, reason: `Malformed JSON in ${filePath}: ${err.message}` };
+      }
+    }
+    if (!adapterId) {
+      return { status: "BLOCKED", code: "INVALID_ROLE_CONFIG", cliExit: 3, reason: "Could not determine adapterId for trust; pass --adapter <id>" };
+    }
+
     if (flags.expect) {
       return commitTrust({
         configRoot,
@@ -76,6 +156,10 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     }
     const plan = JSON.parse(fs.readFileSync(flags.plan, "utf8"));
     const targetPath = path.resolve(plan.targetPath);
+    const baseRoot = plan.scope === "user" ? configRoot : plan.canonicalProjectPath;
+    const contain = assertContainedNoSymlinkPath(baseRoot, targetPath);
+    if (!contain.ok) return { status: "REFUSED", ...contain };
+
     const targetLock = `${targetPath}.lock`;
     const trustLock = path.join(configRoot, ".trust.lock");
 
@@ -85,7 +169,6 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
         withFileLock(
           targetLock,
           () => {
-            // Recompute & verify planDigest under lock!
             const recomputedDigest = computePlanDigest({
               canonicalProjectPath: plan.canonicalProjectPath,
               targetPath: plan.targetPath,
@@ -101,9 +184,9 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
                 reason: `Expected planDigest ${flags.expect}, recomputed ${recomputedDigest}`,
               };
             }
-            if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
-              return { status: "REFUSED", code: "SYMLINK_COLLISION", cliExit: 4, reason: `Refused symlink target: ${targetPath}` };
-            }
+            const recheckContain = assertContainedNoSymlinkPath(baseRoot, targetPath);
+            if (!recheckContain.ok) return { status: "REFUSED", ...recheckContain };
+
             const currentPrior = fs.existsSync(targetPath) ? sha256Text(fs.readFileSync(targetPath, "utf8")) : "absent";
             if (currentPrior !== plan.priorDigest) {
               return {
@@ -116,7 +199,6 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
             const mode = plan.scope === "user" ? 0o600 : 0o644;
             writeFileAtomic(targetPath, plan.newBytes, { mode });
 
-            // Atomically record local-path-scoped project trust when writing project config
             let trustEntry = null;
             if (plan.scope === "project") {
               const tuple = {
@@ -161,27 +243,43 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     );
   }
 
-  // Commands below require resolving an active ADE (or explicit --adapter)
-  const parsedInv = parseMcpInventoryFlag({
-    mcpInventoryArg: flags["mcp-inventory"] ?? null,
-    mcpInventoryFile: flags["mcp-inventory-file"] ?? null,
-    mcpNone: Boolean(flags["mcp-none"]),
-    stdinText,
-  });
-  if (!parsedInv.ok) return parsedInv;
+  // If continuing an existing setup plan --op <opId>, recover pinned adapterId & route from journal BEFORE resolveActiveAde! (C20)
+  let resolvedAdapterId = flags.adapter ?? null;
+  let resolvedRoute = flags.route ?? null;
+  let existingOpJournal = null;
+  if (subcommand === "plan" && flags.op) {
+    const j = new HostOperationJournal({ stateRoot, scopeKind: "op", scopeId: flags.op });
+    existingOpJournal = j.load();
+    if (existingOpJournal) {
+      resolvedAdapterId = existingOpJournal.adapterId;
+      resolvedRoute = existingOpJournal.route;
+    }
+  }
 
-  const resolved = resolveActiveAde({
-    repoRoot,
-    explicitAdapter: flags.adapter ?? null,
-    explicitRoute: flags.route ?? null,
-    env: process.env,
-    mcpInventory: parsedInv.mcpInventory,
-    projectRoot,
-    configRoot,
-  });
-  if (resolved.status !== "RESOLVED") return resolved;
+  if (!existingOpJournal) {
+    const parsedInv = parseMcpInventoryFlag({
+      mcpInventoryArg: flags["mcp-inventory"] ?? null,
+      mcpInventoryFile: flags["mcp-inventory-file"] ?? null,
+      mcpNone: Boolean(flags["mcp-none"]),
+      stdinText,
+    });
+    if (!parsedInv.ok) return parsedInv;
 
-  const adapter = await loadAdapter(repoRoot, resolved.adapterId);
+    const resolved = resolveActiveAde({
+      repoRoot,
+      explicitAdapter: resolvedAdapterId,
+      explicitRoute: resolvedRoute,
+      env: process.env,
+      mcpInventory: parsedInv.mcpInventory,
+      projectRoot,
+      configRoot,
+    });
+    if (resolved.status !== "RESOLVED") return resolved;
+    resolvedAdapterId = resolved.adapterId;
+    resolvedRoute = resolved.route;
+  }
+
+  const adapter = await loadAdapter(repoRoot, resolvedAdapterId);
 
   if (subcommand === "show") {
     const cfg = resolveRoleConfig({
@@ -198,9 +296,13 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
 
   if (subcommand === "ade-default") {
     const targetPath = path.join(projectRoot, ".renacimiento", "ade.json");
+    const contain = assertContainedNoSymlinkPath(projectRoot, targetPath);
+    if (!contain.ok) return { status: "REFUSED", ...contain };
+
     const doc = {
       schemaVersion: 1,
       defaultAdapter: adapter.id,
+      ...(resolvedRoute ? { route: resolvedRoute } : {}),
       ...(profile ? { profile } : {}),
     };
     const newBytes = JSON.stringify(doc, null, 2) + "\n";
@@ -217,6 +319,7 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
       schemaVersion: 1,
       fileKind: "ade_default",
       adapterId: adapter.id,
+      route: resolvedRoute,
       profile,
       scope: "project",
       canonicalProjectPath,
@@ -240,9 +343,14 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
       };
     }
 
+    const targetPath = targetRoleFilePath({ adapterId: adapter.id, scope, projectRoot, configRoot, profile });
+    const baseRoot = scope === "user" ? configRoot : projectRoot;
+    const contain = assertContainedNoSymlinkPath(baseRoot, targetPath);
+    if (!contain.ok) return { status: "REFUSED", ...contain };
+
     const opId = flags.op ?? `setup-${crypto.randomBytes(6).toString("hex")}`;
     const journal = new HostOperationJournal({ stateRoot, scopeKind: "op", scopeId: opId });
-    journal.init({ adapterId: adapter.id, route: resolved.route, command: "setup.plan" });
+    journal.init({ adapterId: adapter.id, route: resolvedRoute, command: "setup.plan" });
     if (flags.results) {
       const rawResults = flags.results === "-" ? stdinText : fs.readFileSync(flags.results, "utf8");
       const ing = journal.ingestRelayResults(rawResults);
@@ -257,7 +365,7 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     let rawCatalog = {};
     try {
       if (typeof adapter.driver.setup?.fetchCatalog === "function") {
-        rawCatalog = await adapter.driver.setup.fetchCatalog({ projectRoot, route: resolved.route, hostPort });
+        rawCatalog = await adapter.driver.setup.fetchCatalog({ projectRoot, route: resolvedRoute, hostPort });
       }
     } catch (err) {
       if (err instanceof HostCallPendingError) {
@@ -279,8 +387,12 @@ export async function runSetupCommand({ repoRoot, subcommand, flags, stdinText }
     if (!valid.ok) {
       return { status: "BLOCKED", code: valid.code, cliExit: 3, reason: valid.error };
     }
+    // Validate answers against live advertised catalog (rejects unadvertised effort -> ROLE_OPTION_STALE, C22)
+    const planned = planRoleBindings({ config: draftDoc, advertisedCatalog: peers });
+    if (planned.status === "BLOCKED") {
+      return { status: "BLOCKED", code: planned.code, cliExit: 3, reason: planned.error };
+    }
 
-    const targetPath = targetRoleFilePath({ adapterId: adapter.id, scope, projectRoot, configRoot, profile });
     const priorDigest = fs.existsSync(targetPath) ? sha256Text(fs.readFileSync(targetPath, "utf8")) : "absent";
     const newBytes = JSON.stringify(draftDoc, null, 2) + "\n";
     const canonicalProjectPath = fs.existsSync(projectRoot) ? fs.realpathSync(projectRoot) : projectRoot;

@@ -143,17 +143,39 @@ export function classifyWslDistro({ requested, allDistros = [], runningDistros =
 export function verifyGitIgnored(projectRoot, targetDir) {
   const absProject = path.resolve(projectRoot);
   const absTarget = path.resolve(targetDir);
-  if (!fs.existsSync(path.join(absProject, ".git"))) {
-    return { ok: true };
+  // Find enclosing git repo root even when projectRoot is a subdirectory below repo root (C10)
+  let gitTop = null;
+  try {
+    gitTop = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: absProject,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return { ok: true }; // Not inside a git repo
   }
-  const rel = path.relative(absProject, absTarget).replaceAll(path.sep, "/");
+  const realGitTop = fs.realpathSync(gitTop);
+  const realTarget = fs.existsSync(absTarget) ? fs.realpathSync(absTarget) : absTarget;
+  // Normalize macOS /var -> /private/var on non-existent target by realpathing deepest existing ancestor
+  let normTarget = realTarget;
+  if (!fs.existsSync(absTarget)) {
+    let cur = absTarget;
+    const suffix = [];
+    while (!fs.existsSync(cur) && path.dirname(cur) !== cur) {
+      suffix.unshift(path.basename(cur));
+      cur = path.dirname(cur);
+    }
+    if (fs.existsSync(cur)) {
+      normTarget = path.join(fs.realpathSync(cur), ...suffix);
+    }
+  }
+  const rel = path.relative(realGitTop, normTarget).replaceAll(path.sep, "/");
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     return { ok: true }; // Target is outside git repo
   }
   try {
-    // Append trailing slash / probe child so directory-only .gitignore rules (e.g. ".agents/skills/") match before mkdir
     execFileSync("git", ["check-ignore", "-q", `${rel.replace(/\/$/, "")}/SKILL.md`], {
-      cwd: absProject,
+      cwd: realGitTop,
       stdio: ["ignore", "pipe", "pipe"],
     });
     return { ok: true };
@@ -162,7 +184,7 @@ export function verifyGitIgnored(projectRoot, targetDir) {
       ok: false,
       code: "PROJECT_TARGET_NOT_IGNORED",
       cliExit: 4,
-      reason: `Project target "${rel}" is not git-ignored; add "${rel}/" to .gitignore before installing`,
+      reason: `Project target "${rel}" is not git-ignored in repo ${realGitTop}; add "${rel}/" to .gitignore before installing`,
       suggestedGitignoreLine: `${rel}/`,
     };
   }

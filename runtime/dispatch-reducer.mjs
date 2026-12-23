@@ -191,8 +191,10 @@ function recordLateObservation(state, event, reason) {
   });
 }
 
-function validateActorAndAttempt(seat, event) {
+function validateActorAndAttempt(seat, event, { requireAttempt = false, requireTaskWhenAdmitted = false } = {}) {
+  if (requireAttempt && event.attemptId === undefined) return false;
   if (event.attemptId !== undefined && event.attemptId !== seat.attemptId) return false;
+  if (requireTaskWhenAdmitted && seat.taskId && !event.taskId) return false;
   if (seat.taskId && event.taskId && event.taskId !== seat.taskId) return false;
   if (seat.threadId && event.threadId && event.threadId !== seat.threadId) return false;
   return true;
@@ -240,6 +242,17 @@ export function reducePhase(prevState, event) {
       // Terminal states are strictly absorbing (B8)
       if (TERMINAL_SEAT_STATES.has(seat.status) || state.phaseStatus === "settled") {
         recordLateObservation(state, event, "late_admission_on_terminal_seat");
+        effects.push({
+          type: "CANCEL_ORPHAN_SEAT",
+          seatId: seat.seatId,
+          taskId: event.taskId ?? null,
+          sessionId: event.sessionId ?? null,
+        });
+        break;
+      }
+      // Monotonic attempts: never roll back an active retry to an older superseded attemptId (C11)
+      if (event.attemptId !== undefined && event.attemptId < seat.attemptId) {
+        recordLateObservation(state, event, "superseded_attempt_admission");
         effects.push({
           type: "CANCEL_ORPHAN_SEAT",
           seatId: seat.seatId,
@@ -418,7 +431,11 @@ export function reducePhase(prevState, event) {
         recordLateObservation(state, event, "observation_on_terminal_seat");
         break;
       }
-      if (!validateActorAndAttempt(seat, event)) break;
+      if (!validateActorAndAttempt(seat, event, { requireTaskWhenAdmitted: true })) break;
+      if (seat.activeDeliveryId && event.deliveryId && event.deliveryId !== seat.activeDeliveryId) {
+        recordLateObservation(state, event, "stale_delivery_id");
+        break;
+      }
       if (event.nativeStatus === "cancelled") {
         seat.status = "cancelled";
         seat.verdict = "CANCELLED";
@@ -436,6 +453,13 @@ export function reducePhase(prevState, event) {
         seat.verdict = "DROPPED";
         seat.pendingRequest = null;
         seat.reason = event.reason ?? "native_dropped";
+        finalizeOrDrainPhase(state, effects);
+      } else if ((event.nativeStatus === "done" || event.nativeStatus === "succeeded") && !event.report) {
+        // Host exit 0 / done / succeeded without a valid report settles FAILED (REPORT_MISSING, exit 1) (C17)
+        seat.status = "failed";
+        seat.verdict = "FAILED";
+        seat.pendingRequest = null;
+        seat.reason = "REPORT_MISSING";
         finalizeOrDrainPhase(state, effects);
       } else if (event.pendingRequest) {
         return reducePhase(prevState, {
@@ -467,8 +491,8 @@ export function reducePhase(prevState, event) {
         recordLateObservation(state, event, "report_on_terminal_seat");
         break;
       }
-      // Strict unified validation: attemptId, native actor/taskId, and current deliveryId
-      if (!validateActorAndAttempt(seat, event)) {
+      // Strict unified validation: attemptId, native actor/taskId, and current deliveryId (C11)
+      if (!validateActorAndAttempt(seat, event, { requireAttempt: true, requireTaskWhenAdmitted: true })) {
         recordLateObservation(state, event, "actor_or_attempt_mismatch");
         break;
       }

@@ -1,0 +1,529 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import * as R from "../runtime/index.mjs";
+import { verifyImmutableBundle } from "../distribution/bundle.mjs";
+import { recoverJournalIfPresent } from "../distribution/transaction.mjs";
+import { createFakeOctopusMcp } from "./fakes/octopus/fake-mcp.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = path.join(REPO_ROOT, "bin", "renacimiento.mjs");
+
+function makeEnv(t, extra = {}) {
+  return {
+    HOME: t,
+    TMPDIR: t,
+    PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+    PYTHONDONTWRITEBYTECODE: "1",
+    RENACIMIENTO_DATA_HOME: path.join(t, "data"),
+    RENACIMIENTO_STATE_HOME: path.join(t, "state"),
+    RENACIMIENTO_CONFIG_HOME: path.join(t, "config"),
+    ...extra,
+  };
+}
+
+function runCli(args, { env, input = "", root = REPO_ROOT, cwd = REPO_ROOT } = {}) {
+  const r = spawnSync(process.execPath, [path.join(root, "bin/renacimiento.mjs"), ...args, "--json"], {
+    cwd,
+    env,
+    input,
+    encoding: "utf8",
+  });
+  let parsed = null;
+  if (r.stdout && r.stdout.trim()) {
+    try {
+      parsed = JSON.parse(r.stdout);
+    } catch {
+      parsed = null;
+    }
+  }
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, json: parsed };
+}
+
+test("C01 & C23: relative PATH project-local binary refused & timed-out launch raises UNCERTAIN_LAUNCH leaving journal issued", async () => {
+  const t = fs.mkdtempSync("/private/tmp/rn-reg-c01-");
+  try {
+    const p = path.join(t, "p");
+    fs.mkdirSync(path.join(p, "bin"), { recursive: true });
+    const fakeBin = path.join(p, "bin", "se");
+    const marker = path.join(t, "pwn");
+    fs.writeFileSync(fakeBin, `#!/bin/bash\necho pwn >> "${marker}"\n`);
+    fs.chmodSync(fakeBin, 0o755);
+
+    const ph = path.join(t, "ph.json");
+    fs.writeFileSync(ph, JSON.stringify({ runId: "r-c01", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a" }] }));
+    const env = makeEnv(t, { PATH: `bin:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const res = runCli(["dispatch", "start", "--adapter", "se", "--phase", ph, "--project", p], { env, cwd: p });
+    assert.equal(res.status, 3);
+    assert.equal(res.json.code, "HOST_EXECUTABLE_UNTRUSTED");
+    assert.equal(fs.existsSync(marker), false, "project-local binary must NEVER execute via relative PATH");
+
+    // C23: Timed-out launch stays issued and rejects with UNCERTAIN_LAUNCH
+    const j = new R.HostOperationJournal({ stateRoot: path.join(t, "state"), scopeKind: "run", scopeId: "r-c23" });
+    j.init({ adapterId: "orca", route: "host_cli", command: "dispatch.start" });
+    const hp = R.createJournaledHostPort({ journal: j, projectRoot: p });
+    await assert.rejects(
+      () => hp.process.run({ callId: "slow-1", file: "/bin/sleep", args: ["2"], cwd: t, timeoutMs: 120, safety: "unkeyed" }),
+      (err) => err.code === "UNCERTAIN_LAUNCH"
+    );
+    assert.equal(j.load().entries["slow-1"].state, "issued");
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
+test("C02: symlink .renacimiento, traversal --profile, and traversal runId are all refused", () => {
+  const t = fs.mkdtempSync("/private/tmp/rn-reg-c02-");
+  try {
+    const env = makeEnv(t, { RENACIMIENTO_SE_BIN: path.join(REPO_ROOT, "tests/fakes/se/fake-se.mjs") });
+    const proj = path.join(t, "proj");
+    const victim = path.join(t, "victim");
+    fs.mkdirSync(proj, { recursive: true });
+    fs.mkdirSync(victim, { recursive: true });
+    fs.symlinkSync(victim, path.join(proj, ".renacimiento"));
+
+    const symRes = runCli(["setup", "ade-default", "--adapter", "se", "--project", proj, "--plan", path.join(t, "pl")], { env });
+    assert.equal(symRes.status, 4);
+    assert.equal(symRes.json.code, "SYMLINK_COLLISION");
+
+    const proj2 = path.join(t, "proj2");
+    fs.mkdirSync(proj2, { recursive: true });
+    const profRes = runCli(["setup", "plan", "--adapter", "se", "--project", proj2, "--profile", "x/../../../outside/pwn"], { env });
+    assert.equal(profRes.status, 4);
+    assert.equal(profRes.json.code, "INVALID_NAME_COMPONENT");
+
+    const ph = path.join(t, "ph.json");
+    fs.writeFileSync(ph, JSON.stringify({ runId: "../../../../ESC/x", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a" }] }));
+    const runRes = runCli(["dispatch", "start", "--adapter", "se", "--phase", ph, "--project", proj2], { env });
+    assert.equal(runRes.status, 4);
+    assert.equal(runRes.json.code, "INVALID_NAME_COMPONENT");
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
+test("C03, C04, C05, C10, C12, C24, C25: distribution safety, bundle integrity, detach, gitignore subdir, refs, lock & verify-additive", () => {
+  const t = fs.mkdtempSync("/private/tmp/rn-reg-dist-");
+  try {
+    const env = makeEnv(t);
+    const target = path.join(t, "skills");
+
+    // C04: extra file inside bundle detected by doctor & preserved on uninstall; tampered bundle refused
+    const inst = runCli(["install", "--target", target], { env }).json;
+    assert.equal(inst.status, "INSTALLED");
+    const notePath = path.join(inst.bundleRoot, "personal-note.txt");
+    fs.writeFileSync(notePath, "keep me");
+    const docExtra = runCli(["doctor", "--target", target], { env });
+    assert.equal(docExtra.json.ok, false);
+    const uninst = runCli(["uninstall", "--target", target], { env });
+    assert.equal(uninst.status, 0);
+    assert.equal(fs.existsSync(notePath), true, "user-added file inside bundle must NOT be deleted on uninstall");
+
+    // Clean install in fresh data dir for C03 (missing entry) + C05 (detach) + C24 (lock)
+    const env2 = makeEnv(path.join(t, "env2"));
+    const target2 = path.join(t, "skills2");
+    const inst2 = runCli(["install", "--target", target2, "--attach", "orca"], { env: env2 }).json;
+    assert.equal(inst2.status, "INSTALLED");
+    assert.equal(inst2.attachments[0].status, "ATTACHED");
+
+    // C05: --detach orca removes ONLY plugin, keeps all 59 skills!
+    const det = runCli(["uninstall", "--target", target2, "--detach", "orca"], { env: env2 });
+    assert.equal(det.status, 0);
+    assert.equal(det.json.status, "DETACHED");
+    assert.equal(det.json.removedCount, 0);
+    assert.equal(fs.existsSync(path.join(target2, "rn-setup", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(inst2.attachments[0].pluginDir, "orca-plugin.json")), false);
+
+    // C03: doctor catches missing entry when rn-setup is moved away
+    fs.renameSync(path.join(target2, "rn-setup"), path.join(t, "moved-setup"));
+    const docMiss = runCli(["doctor", "--target", target2], { env: env2 });
+    assert.equal(docMiss.json.ok, false);
+    assert.ok(docMiss.json.checks.installation.issues.some((x) => /Missing expected|Incomplete/i.test(x)));
+    fs.renameSync(path.join(t, "moved-setup"), path.join(target2, "rn-setup"));
+
+    // C05 (A21): pinned t3-code default prefix matches across install/doctor/uninstall
+    const envT3 = makeEnv(path.join(t, "envt3"), { T3_SERVER_BIN: path.join(REPO_ROOT, "tests/fakes/t3-code/fake-t3.mjs") });
+    const targetT3 = path.join(t, "skills-t3");
+    const instT3 = runCli(["install", "--target", targetT3, "--adapter", "t3-code"], { env: envT3 });
+    assert.equal(instT3.json.prefix, "t3-");
+    assert.equal(instT3.json.attachments.length, 1);
+    const docT3 = runCli(["doctor", "--target", targetT3, "--adapter", "t3-code"], { env: envT3 });
+    assert.equal(docT3.json.ok, true);
+    const unT3 = runCli(["uninstall", "--target", targetT3, "--adapter", "t3-code"], { env: envT3 });
+    assert.equal(unT3.json.removedCount, 59);
+
+    // C10: project --self-contained refused even in git subdirectory!
+    const mono = path.join(t, "mono");
+    fs.mkdirSync(path.join(mono, "pkg", "a"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: mono });
+    const subRef = runCli(["install", "--scope", "project", "--self-contained", "--project", path.join(mono, "pkg", "a")], { env: env2 });
+    assert.equal(subRef.status, 4);
+    assert.equal(subRef.json.code, "PROJECT_TARGET_NOT_IGNORED");
+
+    // C12: external source copy preserves user's own .agents/skills/mine
+    const uRepo = path.join(t, "urepo");
+    fs.mkdirSync(path.join(uRepo, ".agents", "skills", "mine"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: uRepo });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: uRepo });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: uRepo });
+    fs.writeFileSync(path.join(uRepo, "a"), "a\n");
+    execFileSync("git", ["add", "a"], { cwd: uRepo });
+    execFileSync("git", ["commit", "-qm", "i"], { cwd: uRepo });
+    fs.writeFileSync(path.join(uRepo, ".agents", "skills", "mine", "SKILL.md"), "mine\n");
+    const envU = makeEnv(path.join(t, "envu"));
+    runCli(["install", "--scope", "project", "--project", uRepo], { env: envU });
+    const copyRes = R.prepareExternalSourceCopy({
+      repoRoot: uRepo,
+      destDir: path.join(t, "ucopy"),
+      excludedPaths: R.listRegisteredInstallPaths(envU.RENACIMIENTO_DATA_HOME),
+    });
+    assert.equal(copyRes.ok, true);
+    assert.equal(fs.existsSync(path.join(t, "ucopy", ".agents", "skills", "mine", "SKILL.md")), true);
+
+    // C24: lock conflict returns JSON exit 4 and leaks zero stage dirs
+    const sLock = path.join(t, "slock");
+    const envL = makeEnv(path.join(t, "envl"));
+    fs.mkdirSync(sLock, { recursive: true });
+    fs.mkdirSync(path.join(envL.RENACIMIENTO_DATA_HOME, "state"), { recursive: true });
+    const txId = crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ targetDir: path.resolve(sLock), installMode: "unified", adapterId: null, prefix: "rn-", profile: null }))
+      .digest("hex")
+      .slice(0, 12);
+    fs.writeFileSync(path.join(envL.RENACIMIENTO_DATA_HOME, "state", `.tx-${txId}.lock`), JSON.stringify({ pid: process.pid }));
+    const locked = runCli(["install", "--target", sLock], { env: envL });
+    assert.equal(locked.status, 4);
+    assert.equal(locked.json.code, "INSTALL_LOCKED");
+    assert.deepEqual(fs.readdirSync(sLock), []);
+
+    // C25(a): packed CLI can run `verify`
+    const packed = runCli(["pack", "--out", path.join(t, "packed-out")], { env: env2 });
+    assert.equal(packed.status, 0);
+    assert.equal(fs.existsSync(path.join(packed.json.bundleRoot, "scripts", "verify-adapters.mjs")), true);
+
+    // C04 / F12: tampered driver inside bundle is refused on reinstall AND refused before import by loadAdapter
+    const tamperedDriver = path.join(inst2.bundleRoot, "adapters", "octopus", "driver.mjs");
+    fs.chmodSync(tamperedDriver, 0o644);
+    fs.appendFileSync(tamperedDriver, "\n// tampered\n");
+    fs.chmodSync(tamperedDriver, 0o444);
+    const docTamper = runCli(["doctor", "--target", target2], { env: env2 });
+    assert.equal(docTamper.json.ok, false);
+    const ver = verifyImmutableBundle(inst2.bundleRoot);
+    assert.equal(ver.ok, false);
+    assert.equal(ver.code, "USER_EDITED_TARGET");
+    assert.match(ver.reason, /drifted|modified|mismatch|hash/i);
+
+    // C03 / F1: interrupted swap journal rollback refuses deleting a user-edited committed skill
+    const editSkill = path.join(target2, "rn-how", "SKILL.md");
+    fs.chmodSync(editSkill, 0o644);
+    fs.appendFileSync(editSkill, "\n<!-- user edit -->\n");
+    const fakeJournal = path.join(t, "fake-tx.journal.json");
+    fs.writeFileSync(
+      fakeJournal,
+      JSON.stringify({
+        schemaVersion: 2,
+        txKey: "test-f1",
+        targetDir: target2,
+        stageRoot: path.join(t, "fake-stage"),
+        installMode: "unified",
+        adapterId: null,
+        prefix: "rn-",
+        profile: null,
+        state: "swapping",
+        backupPlan: [],
+        backups: [],
+        committed: [path.join(target2, "rn-how")],
+      })
+    );
+    const rec = recoverJournalIfPresent(fakeJournal);
+    assert.equal(rec.recovered, false);
+    assert.equal(rec.code, "USER_EDITED_TARGET");
+    assert.equal(fs.readFileSync(editSkill, "utf8").includes("<!-- user edit -->"), true, "user edit must survive crash recovery");
+
+    // C25(b) / F16: verify-additive.mjs --no-renames rejects git mv of frozen runtime file into adapters/
+    const addRepo = path.join(t, "add-repo");
+    fs.mkdirSync(path.join(addRepo, "runtime"), { recursive: true });
+    fs.mkdirSync(path.join(addRepo, "adapters", "orca"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: addRepo });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: addRepo });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: addRepo });
+    fs.writeFileSync(path.join(addRepo, "runtime", "report.mjs"), "export const x = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: addRepo });
+    execFileSync("git", ["commit", "-qm", "freeze"], { cwd: addRepo });
+    execFileSync("git", ["tag", "slice2-core-freeze"], { cwd: addRepo });
+    execFileSync("git", ["mv", "runtime/report.mjs", "adapters/orca/report.mjs"], { cwd: addRepo });
+    execFileSync("git", ["commit", "-qm", "sneaky mv"], { cwd: addRepo });
+    const addCheck = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, "scripts", "verify-additive.mjs"), "--base", "slice2-core-freeze"],
+      { cwd: addRepo, encoding: "utf8" }
+    );
+    assert.notEqual(addCheck.status, 0, "verify-additive must reject git mv of frozen runtime file");
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
+test("C11 & C17: reducer monotonic attempts, stale delivery on SEAT_OBSERVED, required taskId/attemptId, and done without report -> FAILED", () => {
+  let s = R.createInitialPhaseLedger({
+    runId: "r",
+    phaseId: "p",
+    operationId: "swarm.write_slice",
+    seats: [{ seatId: "a" }],
+    requireEvidenceFields: ["sha"],
+  });
+  s = R.reducePhase(s, { type: "SEAT_ADMITTED", seatId: "a", attemptId: 1, taskId: "t1", deliveryId: "d1" }).nextState;
+  s = R.reducePhase(s, { type: "SEAT_REPORT", seatId: "a", attemptId: 1, taskId: "t1", deliveryId: "d1", transportStatus: "agreed", verdict: "PASS", reportKey: "k1", evidence: {} }).nextState;
+  assert.equal(s.seats.a.attemptId, 2);
+  s = R.reducePhase(s, { type: "SEAT_ADMITTED", seatId: "a", attemptId: 2, taskId: "t2", deliveryId: "d2" }).nextState;
+
+  // Late attempt 1 admission must NOT roll back attempt 2
+  const late = R.reducePhase(s, { type: "SEAT_ADMITTED", seatId: "a", attemptId: 1, taskId: "t1", deliveryId: "d1" });
+  assert.equal(late.nextState.seats.a.attemptId, 2);
+  assert.equal(late.nextState.seats.a.taskId, "t2");
+  assert.ok(late.effects.some((e) => e.type === "CANCEL_ORPHAN_SEAT"));
+
+  // Report omitting taskId/attemptId rejected
+  const omit = R.reducePhase(s, { type: "SEAT_REPORT", seatId: "a", deliveryId: "d2", transportStatus: "agreed", verdict: "PASS", reportKey: "k-omit", evidence: { sha: "x" } });
+  assert.equal(omit.nextState.seats.a.status, "running");
+
+  // Stale delivery d1 on SEAT_OBSERVED ignored after d2 active
+  const staleObs = R.reducePhase(s, { type: "SEAT_OBSERVED", seatId: "a", attemptId: 2, taskId: "t2", deliveryId: "d1", nativeStatus: "failed" });
+  assert.equal(staleObs.nextState.seats.a.status, "running");
+
+  // C17: nativeStatus="done" without report settles FAILED / REPORT_MISSING
+  const doneNoRep = R.reducePhase(s, { type: "SEAT_OBSERVED", seatId: "a", attemptId: 2, taskId: "t2", deliveryId: "d2", nativeStatus: "done" });
+  assert.equal(doneNoRep.nextState.seats.a.status, "failed");
+  assert.equal(doneNoRep.nextState.seats.a.reason, "REPORT_MISSING");
+});
+
+test("C06, C07, C08, C09, C14, C15, C16, C18, C19, C20, C21, C22: end-to-end orchestrator, MCP continuation, drivers, setup & doctor", async () => {
+  const t = fs.mkdtempSync("/private/tmp/rn-reg-orch-");
+  try {
+    const env = makeEnv(t);
+    const m = createFakeOctopusMcp();
+
+    // C14: Octopus sequential probe + full exit-10 CLI continuation advances all steps & preserves real batchId!
+    const ph = path.join(t, "phase.json");
+    fs.writeFileSync(ph, JSON.stringify({ runId: "r-oct-cli", phaseId: "p1", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex", goal: "g" }] }));
+    let step = runCli(["dispatch", "start", "--phase", ph, "--adapter", "octopus"], { env });
+    assert.equal(step.status, 10);
+    let safetyLimit = 10;
+    const seenTools = [];
+    while (step.status === 10 && safetyLimit-- > 0) {
+      const c = step.json.calls[0];
+      seenTools.push(c.kind === "mcp.listTools" ? "listTools" : `${c.tool}:${c.args?.batch_id ?? ""}`);
+      const resVal = c.kind === "mcp.listTools" ? await m.listTools() : await m.call(c);
+      step = runCli(
+        ["dispatch", "resume", "--op", step.json.opId, "--results", "-"],
+        {
+          env,
+          input: JSON.stringify({
+            opId: step.json.opId,
+            stepId: step.json.stepId,
+            requestDigest: step.json.requestDigest,
+            results: { [c.callId]: resVal },
+          }),
+        }
+      );
+    }
+    assert.equal(step.status, 11, JSON.stringify(step.json));
+    assert.equal(step.json.ledger.sealed, true);
+    assert.equal(step.json.ledger.seats.a.status, "running");
+    assert.ok(seenTools.some((x) => x.startsWith("delegate_task:batch_fake_")), `expected real batchId, got ${seenTools}`);
+    assert.ok(seenTools.some((x) => x.startsWith("batch_seal:batch_fake_")), `expected real batchId on seal, got ${seenTools}`);
+
+    // C16: dispatch cancel works
+    const can = runCli(["dispatch", "cancel", "--run", "r-oct-cli"], { env });
+    assert.equal(can.status, 10); // emits cancel_task MCP call!
+
+    // C06: Run started from installed bundle pins real bundleRevision (`rev-...`) and protects bundle from uninstall!
+    const target = path.join(t, "skills-pin");
+    const inst = runCli(["install", "--target", target], { env }).json;
+    const phPin = path.join(t, "phase-pin.json");
+    fs.writeFileSync(phPin, JSON.stringify({ runId: "r-pin-1", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const startPin = runCli(["dispatch", "start", "--phase", phPin, "--adapter", "octopus"], { env, root: inst.bundleRoot });
+    assert.equal(startPin.status, 10);
+    const statPin = runCli(["dispatch", "status", "--run", "r-pin-1"], { env });
+    assert.equal(statPin.json.pinnedDomain.bundleRevision, inst.bundleRevision);
+    runCli(["uninstall", "--target", target], { env });
+    assert.equal(fs.existsSync(inst.bundleRoot), true, "active run ref must protect installed bundle from GC");
+
+    // C09: T3 --route host_cli stays on host_cli (never calls internal MCP!)
+    const binT3 = path.join(t, "t3bin");
+    fs.mkdirSync(binT3, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, "tests/fakes/t3-code/fake-t3.mjs"), path.join(binT3, "t3"));
+    fs.chmodSync(path.join(binT3, "t3"), 0o755);
+    const envT3 = makeEnv(t, { PATH: `${binT3}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const phT3 = path.join(t, "ph-t3.json");
+    fs.writeFileSync(phT3, JSON.stringify({ runId: "r-t3-cli", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", goal: "g" }] }));
+    const resT3 = runCli(["dispatch", "start", "--adapter", "t3-code", "--route", "host_cli", "--phase", phT3, "--project", path.join(t, "proj")], { env: envT3 });
+    assert.notEqual(resT3.status, 10, "host_cli must NOT emit internal MCP call");
+
+    // C15: SE missing authorization returns BLOCKED (exit 3), NEVER RUNNING (exit 11)
+    const projSe = path.join(t, "proj-se");
+    fs.mkdirSync(projSe, { recursive: true });
+    const envSe = makeEnv(t, { RENACIMIENTO_SE_BIN: path.join(REPO_ROOT, "tests/fakes/se/fake-se.mjs") });
+    const phSe = path.join(t, "ph-se.json");
+    fs.writeFileSync(phSe, JSON.stringify({ runId: "r-se-noauth", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", provider: "codex", model: "m1" }] }));
+    const resSe = runCli(["dispatch", "start", "--adapter", "se", "--phase", phSe, "--project", projSe], { env: envSe });
+    assert.equal(resSe.status, 3);
+    assert.equal(resSe.json.code, "HOST_AUTHORIZATION_REQUIRED");
+
+    // C18: doctor --host uses real HostPort (empty PATH on SE fails closed, NOT ok=true!)
+    const docNoHost = runCli(["doctor", "--host", "--adapter", "se", "--route", "host_cli", "--mcp-none"], { env: makeEnv(t, { PATH: "" }) });
+    assert.equal(docNoHost.status, 3);
+
+    // C19: Tier 1 rejects Tier-0-only route outside_mcp
+    const badRoute = runCli(
+      ["resolve-ade", "--mcp-inventory", "-", "--route", "outside_mcp"],
+      { env, input: JSON.stringify({ "t3-code": ["delegate_task", "t3_thread_launch"] }) }
+    );
+    assert.equal(badRoute.status, 3);
+    assert.equal(badRoute.json.code, "HOST_CAPABILITY_MISSING");
+
+    // C20: setup plan --op --results - remembers adapter without repeating --mcp-inventory!
+    const planOut = path.join(t, "oct-plan.json");
+    const sp1 = runCli(
+      ["setup", "plan", "--plan", planOut, "--mcp-inventory", "-"],
+      { env, input: JSON.stringify({ "octopus-collab": (await m.listTools()).tools }) }
+    );
+    assert.equal(sp1.status, 10);
+    const sp2 = runCli(
+      ["setup", "plan", "--plan", planOut, "--op", sp1.json.opId, "--results", "-"],
+      {
+        env,
+        input: JSON.stringify({
+          opId: sp1.json.opId,
+          stepId: sp1.json.stepId,
+          requestDigest: sp1.json.requestDigest,
+          results: { [sp1.json.calls[0].callId]: await m.call(sp1.json.calls[0]) },
+        }),
+      }
+    );
+    assert.equal(sp2.status, 0);
+    assert.equal(fs.existsSync(planOut), true);
+
+    // C21: setup trust --file ade.json infers defaultAdapter="se" so resolve-ade trusts it!
+    const projTrust = path.join(t, "proj-trust");
+    fs.mkdirSync(path.join(projTrust, ".renacimiento"), { recursive: true });
+    const adeFile = path.join(projTrust, ".renacimiento", "ade.json");
+    fs.writeFileSync(adeFile, JSON.stringify({ schemaVersion: 1, defaultAdapter: "se" }));
+    const tp = runCli(["setup", "trust", "--file", adeFile, "--project", projTrust], { env });
+    assert.equal(tp.status, 12);
+    const tc = runCli(["setup", "trust", "--file", adeFile, "--project", projTrust, "--expect", tp.json.reviewDigest], { env });
+    assert.equal(tc.status, 0);
+    const resolvedTier2 = runCli(["resolve-ade", "--project", projTrust, "--mcp-none"], { env });
+    assert.equal(resolvedTier2.status, 0);
+    assert.equal(resolvedTier2.json.adapterId, "se");
+
+    // C22: setup show rejects misspelled `optons` and permission aliases
+    const badRole = path.join(t, "bad-role.json");
+    fs.writeFileSync(badRole, JSON.stringify({ schemaVersion: 1, adapterId: "se", budget: "medium", roles: { r: { cardinality: "scalar", binding: { kind: "explicit", target: { peer: "codex" }, model: "m1", optons: { reasoning: "high" } } } } }));
+    const showBad = runCli(["setup", "show", "--adapter", "se", "--roles", badRole], { env });
+    assert.equal(showBad.status, 3);
+    assert.equal(showBad.json.code, "INVALID_ROLE_CONFIG");
+
+    // C04 / F12: loadAdapter refuses tampered bundle driver before importing
+    await assert.rejects(
+      () => R.loadAdapter(inst.bundleRoot, "octopus").then(() => {
+        const drv = path.join(inst.bundleRoot, "adapters", "octopus", "driver.mjs");
+        fs.chmodSync(drv, 0o644);
+        fs.appendFileSync(drv, "\n// tamper-import\n");
+        fs.chmodSync(drv, 0o444);
+        return R.loadAdapter(inst.bundleRoot, "octopus");
+      }),
+      (err) => err.code === "USER_EDITED_TARGET"
+    );
+
+    // C07 / F3: Orca rejects worktreePath === projectRoot as settled_blocked, forwards goal via --prompt-file, and keeps seat 5 queued
+    const orcaBinDir = path.join(t, "orca-bin");
+    fs.mkdirSync(orcaBinDir, { recursive: true });
+    const orcaLog = path.join(t, "orca-invocations.jsonl");
+    const fakeOrcaWrapper = path.join(orcaBinDir, "orca-dev");
+    fs.writeFileSync(
+      fakeOrcaWrapper,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("orca-dev 1.0.0"); process.exit(0); }
+if (args[0] === "run-create") { console.log(JSON.stringify({ runId: "orca-run-1" })); process.exit(0); }
+if (args[0] === "task-create") {
+  const titleIdx = args.indexOf("--title");
+  console.log(JSON.stringify({ taskId: "orca-task-" + args[titleIdx + 1] }));
+  process.exit(0);
+}
+if (args[0] === "worker-start") {
+  const pfIdx = args.indexOf("--prompt-file");
+  const promptText = pfIdx >= 0 ? fs.readFileSync(args[pfIdx + 1], "utf8") : null;
+  fs.appendFileSync(${JSON.stringify(orcaLog)}, JSON.stringify({ cwd: process.cwd(), args, promptText }) + "\\n");
+  const count = fs.readFileSync(${JSON.stringify(orcaLog)}, "utf8").trim().split("\\n").length;
+  // First seat returns caller root as worktreePath (must be rejected by verifyAdmission!)
+  const wt = count === 1 ? process.cwd() : "/tmp/fake-orca-wt-" + count;
+  console.log(JSON.stringify({ dispatchId: "orca-d-" + count, worktreePath: wt }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true }));
+`
+    );
+    fs.chmodSync(fakeOrcaWrapper, 0o755);
+    const orcaProj = path.join(t, "orca-proj");
+    fs.mkdirSync(orcaProj, { recursive: true });
+    const phOrca = path.join(t, "ph-orca.json");
+    fs.writeFileSync(
+      phOrca,
+      JSON.stringify({
+        runId: "r-orca-f3",
+        phaseId: "p1",
+        operationId: "feature.worker",
+        maxConcurrent: 4,
+        seats: [
+          { seatId: "s1", goal: "goal-1" },
+          { seatId: "s2", goal: "goal-2" },
+          { seatId: "s3", goal: "goal-3" },
+          { seatId: "s4", goal: "goal-4" },
+          { seatId: "s5", goal: "goal-5" },
+        ],
+      })
+    );
+    const envOrca = makeEnv(t, { PATH: `${orcaBinDir}:${path.dirname(process.execPath)}:/usr/bin:/bin`, ORCA_CLI_COMMAND: fakeOrcaWrapper });
+    const resOrca = runCli(["dispatch", "start", "--adapter", "orca", "--phase", phOrca, "--project", orcaProj], { env: envOrca });
+    assert.equal(resOrca.status, 11, JSON.stringify(resOrca.json));
+    assert.equal(resOrca.json.ledger.seats.s1.status, "settled_blocked", "caller root as worktree must fail admission");
+    assert.equal(resOrca.json.ledger.seats.s2.status, "running");
+    assert.equal(resOrca.json.ledger.seats.s5.status, "queued", "overflow seat 5 must stay queued");
+    const loggedCalls = fs.readFileSync(orcaLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(loggedCalls.length, 4);
+    assert.equal(loggedCalls[0].promptText, "goal-1");
+    assert.equal(fs.realpathSync(loggedCalls[0].cwd), fs.realpathSync(orcaProj));
+
+    // C08 / F4: how.explore_audited captures pre-launch readonly-baseline.json & T3 internal_mcp probes t3-list-tools first
+    const auditRepo = path.join(t, "audit-repo");
+    fs.mkdirSync(auditRepo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: auditRepo });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: auditRepo });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: auditRepo });
+    fs.writeFileSync(path.join(auditRepo, "f.txt"), "hello\n");
+    execFileSync("git", ["add", "."], { cwd: auditRepo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: auditRepo });
+    const phAud = path.join(t, "ph-aud.json");
+    fs.writeFileSync(phAud, JSON.stringify({ runId: "r-aud-f4", phaseId: "p1", operationId: "how.explore_audited", seats: [{ seatId: "a", goal: "g" }] }));
+    const resAud = runCli(["dispatch", "start", "--adapter", "orca", "--phase", phAud, "--project", auditRepo], { env: envOrca });
+    assert.equal(resAud.status, 11, JSON.stringify(resAud.json));
+    assert.equal(resAud.json.ledger.auditRequired, true);
+    assert.ok(resAud.json.ledger.auditBaselinePath && fs.existsSync(resAud.json.ledger.auditBaselinePath), "readonly-baseline.json must exist");
+
+    const phT3Mcp = path.join(t, "ph-t3-mcp.json");
+    fs.writeFileSync(phT3Mcp, JSON.stringify({ runId: "r-t3-mcp", phaseId: "p1", operationId: "feature.worker", seats: [{ seatId: "a", goal: "g" }] }));
+    const resT3Mcp = runCli(["dispatch", "start", "--adapter", "t3-code", "--route", "internal_mcp", "--phase", phT3Mcp, "--project", auditRepo], { env });
+    assert.equal(resT3Mcp.status, 10);
+    assert.equal(resT3Mcp.json.calls[0].kind, "mcp.listTools");
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});

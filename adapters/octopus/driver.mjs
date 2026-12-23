@@ -63,16 +63,21 @@ export function createDriver({ manifest }) {
         };
       }
 
-      const [peers, caps] = await Promise.all([
-        hostPort.mcp.call({ callId: "oct-list-peers", server: "octopus-collab", tool: "list_peers", args: {}, safety: "read" }),
-        hostPort.mcp.call({
-          callId: "oct-caps",
-          server: "octopus-collab",
-          tool: "orchestrator_capabilities",
-          args: {},
-          safety: "read",
-        }),
-      ]);
+      // Sequential MCP probe calls so exit-10 relay steps never overwrite each other (C14)
+      const peers = await hostPort.mcp.call({
+        callId: "oct-list-peers",
+        server: "octopus-collab",
+        tool: "list_peers",
+        args: {},
+        safety: "read",
+      });
+      const caps = await hostPort.mcp.call({
+        callId: "oct-caps",
+        server: "octopus-collab",
+        tool: "orchestrator_capabilities",
+        args: {},
+        safety: "read",
+      });
 
       const strictIsolation = caps?.strict_isolation === true;
       const callerOwned = Boolean(peers?.caller_session_id);

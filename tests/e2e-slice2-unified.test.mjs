@@ -29,6 +29,8 @@ test("E2E-S2-1: full 5-ADE unified install + attachments (orca,paseo,t3-code) + 
       RENACIMIENTO_DATA_HOME: dataDir,
       RENACIMIENTO_STATE_HOME: path.join(tmp, "state"),
       RENACIMIENTO_CONFIG_HOME: path.join(tmp, "config"),
+      PASEO_SERVER_BIN: path.join(REPO_ROOT, "tests", "fakes", "paseo", "fake-paseo.mjs"),
+      T3_SERVER_BIN: path.join(REPO_ROOT, "tests", "fakes", "t3-code", "fake-t3.mjs"),
     };
 
     // 1. Unified install (59 entries, rn- prefix) + attachments for Orca, Paseo, and T3 Code

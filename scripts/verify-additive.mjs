@@ -53,7 +53,8 @@ function git(repo, ...args) {
 }
 
 function listChangedFiles(repo, range) {
-  const out = git(repo, "diff", "--name-only", range);
+  // --no-renames ensures `git mv runtime/foo adapters/x/foo` reports deletion of the frozen core file (C25)
+  const out = git(repo, "diff", "--name-only", "--no-renames", range);
   return out ? out.split("\n").map((s) => s.trim()).filter(Boolean) : [];
 }
 

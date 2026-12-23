@@ -64,7 +64,7 @@ async function main() {
   } else if (command === "install") {
     res = await runInstallCommand({ repoRoot: REPO_ROOT, flags });
   } else if (command === "uninstall") {
-    res = runUninstallCommand({ flags });
+    res = runUninstallCommand({ repoRoot: REPO_ROOT, flags });
   } else if (command === "doctor") {
     res = await runDoctorCommand({ repoRoot: REPO_ROOT, flags, stdinText });
   } else if (command === "verify") {

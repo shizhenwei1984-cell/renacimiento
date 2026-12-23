@@ -1,6 +1,8 @@
 import fs from "node:fs";
 
 import {
+  answerDispatchRequest,
+  cancelDispatchRun,
   inspectDispatchStatus,
   resumeDispatchWithPinCheck,
   startDispatchPhase,
@@ -17,18 +19,46 @@ export async function runDispatchCommand({ repoRoot, subcommand, flags, stdinTex
     return inspectDispatchStatus({ projectRoot, runId: flags.run });
   }
 
+  if (subcommand === "cancel") {
+    const runId = flags.run ?? flags.op;
+    if (!runId) {
+      return { status: "ERROR", cliExit: 2, reason: "dispatch cancel requires --run <id>" };
+    }
+    return cancelDispatchRun({ repoRoot, projectRoot, runId });
+  }
+
+  if (subcommand === "answer") {
+    const runId = flags.run ?? flags.op;
+    if (!runId || !flags.seat || !flags.request) {
+      return { status: "ERROR", cliExit: 2, reason: "dispatch answer requires --run <id> --seat <seatId> --request <nativeRequestId>" };
+    }
+    return answerDispatchRequest({
+      repoRoot,
+      projectRoot,
+      runId,
+      seatId: flags.seat,
+      nativeRequestId: flags.request,
+      message: flags.message ?? "",
+      action: flags.action ?? "reply",
+      responder: flags.responder ?? "coordinator",
+    });
+  }
+
   if (subcommand === "resume") {
     const runId = flags.run ?? flags.op;
     if (!runId) {
       return { status: "ERROR", cliExit: 2, reason: "dispatch resume requires --run <id> or --op <id>" };
     }
     const relayResults = flags.results === "-" ? stdinText : flags.results ? fs.readFileSync(flags.results, "utf8") : null;
+    const wakePayload = flags.wake === "-" ? stdinText : flags.wake ? fs.readFileSync(flags.wake, "utf8") : null;
     return resumeDispatchWithPinCheck({
+      repoRoot,
       projectRoot,
       runId,
       explicitAdapter: flags.adapter ?? null,
       explicitRoute: flags.route ?? null,
       relayResults,
+      wakePayload,
     });
   }
 

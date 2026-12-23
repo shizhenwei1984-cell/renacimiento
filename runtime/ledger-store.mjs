@@ -38,8 +38,19 @@ export function projectStorageKey(projectRoot) {
   return crypto.createHash("sha256").update(path.resolve(projectRoot)).digest("hex").slice(0, 16);
 }
 
+const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+function assertSafeId(id, label = "runId") {
+  if (typeof id !== "string" || !SAFE_ID_RE.test(id) || id.includes("..")) {
+    const err = new Error(`Invalid ${label} "${id}": must match ${SAFE_ID_RE}`);
+    err.code = "INVALID_NAME_COMPONENT";
+    throw err;
+  }
+}
+
 export class RunLedgerStore {
   constructor({ stateRoot = resolveStateRoot(), dataRoot = resolveDataRoot(), projectRoot, runId }) {
+    assertSafeId(runId, "runId");
     if (projectRoot && isInsideDir(projectRoot, stateRoot)) {
       const err = new Error(`Refused stateRoot inside project worktree: ${stateRoot}`);
       err.code = "DURABLE_STORE_UNAVAILABLE";
@@ -50,6 +61,11 @@ export class RunLedgerStore {
     this.projectKey = projectStorageKey(projectRoot || process.cwd());
     this.runId = runId;
     this.runDir = path.join(this.stateRoot, "runs", this.projectKey, runId);
+    if (!isInsideDir(this.stateRoot, this.runDir)) {
+      const err = new Error(`runDir escapes stateRoot: ${this.runDir}`);
+      err.code = "INVALID_NAME_COMPONENT";
+      throw err;
+    }
     this.ledgerPath = path.join(this.runDir, "ledger.json");
     this.lockPath = path.join(this.runDir, ".run.lock");
   }

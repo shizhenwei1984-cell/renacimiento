@@ -123,4 +123,6 @@ export {
   startDispatchPhase,
   inspectDispatchStatus,
   resumeDispatchWithPinCheck,
+  cancelDispatchRun,
+  answerDispatchRequest,
 } from "./orchestrator.mjs";

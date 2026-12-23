@@ -22,8 +22,18 @@ export class UncertainLaunchError extends Error {
   }
 }
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 function isInsideDir(parent, child) {
-  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  const realParent = safeRealpath(parent);
+  const realChild = safeRealpath(child);
+  const rel = path.relative(realParent, realChild);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
@@ -37,12 +47,17 @@ export function buildAllowedProcessEnv(sourceEnv = process.env, hostProcessEnv =
   return out;
 }
 
-export function resolveSafeHostExecutable(file, projectRoot, sourceEnv = process.env) {
+export function resolveSafeHostExecutable(file, projectRoot, sourceEnv = process.env, cwd = process.cwd()) {
   let resolved = file;
-  if (!path.isAbsolute(file)) {
+  if (path.isAbsolute(file)) {
+    resolved = path.resolve(file);
+  } else if (file.includes("/") || file.includes("\\")) {
+    resolved = path.resolve(cwd, file);
+  } else {
     const pathDirs = (sourceEnv.PATH || "").split(path.delimiter).filter(Boolean);
     for (const d of pathDirs) {
-      const cand = path.join(d, file);
+      const absDir = path.isAbsolute(d) ? d : path.resolve(cwd, d);
+      const cand = path.join(absDir, file);
       if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
         resolved = cand;
         break;
@@ -65,15 +80,15 @@ export function resolveSafeHostExecutable(file, projectRoot, sourceEnv = process
 /**
  * Journaled HostPort enforcing:
  * - intent persisted before I/O, returned persisted before handing back to driver
- * - read/keyed/unkeyed replay safety (unkeyed issued -> UNCERTAIN_LAUNCH)
- * - shell: false, explicit env allowlist, project-root binary refusal, earlyReceipt capture
+ * - read/keyed/unkeyed replay safety (unkeyed issued or timed-out -> UNCERTAIN_LAUNCH)
+ * - shell: false, explicit env allowlist, realpath project-root binary refusal, earlyReceipt capture
  */
 export function createJournaledHostPort({
   journal,
   projectRoot = null,
   hostProcessEnv = [],
   sourceEnv = process.env,
-  inProcessMcp = null, // optional fake/in-process MCP executor for deterministic tests
+  inProcessMcp = null,
 }) {
   return {
     mcp: {
@@ -140,7 +155,7 @@ export function createJournaledHostPort({
           }
         }
 
-        const safeFile = resolveSafeHostExecutable(file, projectRoot, sourceEnv);
+        const safeFile = resolveSafeHostExecutable(file, projectRoot, sourceEnv, cwd);
         const req = { kind: "process.run", callId, file: safeFile, args, cwd, safety, effectKey };
         journal.recordIssued({ callId, effectKey, safety, requestPayload: req });
 
@@ -156,7 +171,9 @@ export function createJournaledHostPort({
           let stdout = "";
           let stderr = "";
           let earlyCaptured = false;
+          let timedOut = false;
           const timer = setTimeout(() => {
+            timedOut = true;
             child.kill("SIGKILL");
           }, timeoutMs);
 
@@ -186,6 +203,12 @@ export function createJournaledHostPort({
           });
           child.on("close", (code) => {
             clearTimeout(timer);
+            if (timedOut) {
+              // Timed-out launch remains "issued" and enters uncertain-launch reconciliation (C23)
+              const curEntry = journal.load()?.entries?.[callId] ?? null;
+              reject(new UncertainLaunchError(callId, curEntry));
+              return;
+            }
             resolve({ exitCode: code ?? 1, stdout, stderr });
           });
 

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -290,6 +291,19 @@ export async function loadAdapter(repoRoot, adapterId, ctx = {}) {
   }
 
   const driverPath = assertSafeContainedFile(entry.dir, entry.manifest.driverEntry);
+  // If running from an installed bundle, verify driverEntry SHA-256 against bundle-manifest.json before import (C04)
+  const bundleManifestPath = path.join(repoRoot, "bundle-manifest.json");
+  if (fs.existsSync(bundleManifestPath)) {
+    const bm = JSON.parse(fs.readFileSync(bundleManifestPath, "utf8"));
+    const relDriver = path.relative(fs.realpathSync(repoRoot), driverPath).replaceAll(path.sep, "/");
+    const expected = bm.entries?.[relDriver];
+    const actualSha = crypto.createHash("sha256").update(fs.readFileSync(driverPath)).digest("hex");
+    if (!expected || expected.sha256 !== actualSha) {
+      const err = new Error(`Refused tampered bundle driver "${relDriver}" (digest mismatch)`);
+      err.code = "USER_EDITED_TARGET";
+      throw err;
+    }
+  }
   const mod = await import(pathToFileURL(driverPath).href);
   const driver =
     typeof mod.createDriver === "function"

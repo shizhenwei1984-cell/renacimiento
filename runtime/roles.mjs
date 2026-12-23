@@ -10,14 +10,33 @@ const VALID_BINDING_KINDS = new Set(["explicit", "provider_default", "inherit_pa
 const ALLOWED_TOP_KEYS = new Set(["schemaVersion", "adapterId", "profile", "projectIdentity", "budget", "roles"]);
 
 const FORBIDDEN_AUTHORITY_KEYS = new Set([
-  "trustOverride",
-  "allowBypass",
+  "trustoverride",
+  "allowbypass",
   "permission",
-  "permissionOverride",
-  "customEndpoint",
+  "permission_mode",
+  "permissionmode",
+  "permissionoverride",
+  "dangerouslyskippermissions",
+  "customendpoint",
   "credentials",
-  "untrustedProviders",
+  "apikey",
+  "api_key",
+  "token",
+  "secret",
+  "untrustedproviders",
 ]);
+
+const ALLOWED_ROLE_KEYS = {
+  scalar: new Set(["cardinality", "binding", "budgetFixed"]),
+  seat_list: new Set(["cardinality", "seats"]),
+  preference_pool: new Set(["cardinality", "pool"]),
+};
+const ALLOWED_BINDING_KEYS = {
+  explicit: new Set(["kind", "target", "model", "options"]),
+  provider_default: new Set(["kind", "target", "options"]),
+  inherit_parent: new Set(["kind"]),
+};
+const ALLOWED_TARGET_KEYS = new Set(["host", "peer", "providerInstance"]);
 
 function findForbiddenAuthorityKey(node, trail = "") {
   if (!node || typeof node !== "object") return null;
@@ -30,11 +49,24 @@ function findForbiddenAuthorityKey(node, trail = "") {
   }
   for (const [k, v] of Object.entries(node)) {
     const nextTrail = trail ? `${trail}.${k}` : k;
-    if (FORBIDDEN_AUTHORITY_KEYS.has(k)) {
+    if (FORBIDDEN_AUTHORITY_KEYS.has(k.toLowerCase())) {
       return nextTrail;
     }
     const hit = findForbiddenAuthorityKey(v, nextTrail);
     if (hit) return hit;
+  }
+  return null;
+}
+
+function validateTarget(target, label) {
+  if (!target || typeof target !== "object" || Array.isArray(target)) {
+    return `${label}.target must be an object`;
+  }
+  for (const k of Object.keys(target)) {
+    if (!ALLOWED_TARGET_KEYS.has(k)) return `${label}.target has unknown key "${k}"`;
+  }
+  if (typeof target.peer !== "string" || !target.peer) {
+    return `${label}.target.peer is required`;
   }
   return null;
 }
@@ -46,14 +78,24 @@ function validateBinding(binding, label) {
   if (!VALID_BINDING_KINDS.has(binding.kind)) {
     return `${label}.kind "${binding.kind}" is invalid`;
   }
+  const allowed = ALLOWED_BINDING_KEYS[binding.kind];
+  for (const k of Object.keys(binding)) {
+    if (!allowed.has(k)) {
+      return `${label} has unknown key "${k}"`;
+    }
+  }
+  if (binding.options !== undefined && (!binding.options || typeof binding.options !== "object" || Array.isArray(binding.options))) {
+    return `${label}.options must be an object`;
+  }
   if (binding.kind === "explicit") {
-    if (!binding.target?.peer || typeof binding.model !== "string" || !binding.model) {
-      return `${label} explicit binding requires target.peer and model`;
+    const tErr = validateTarget(binding.target, label);
+    if (tErr) return tErr;
+    if (typeof binding.model !== "string" || !binding.model) {
+      return `${label} explicit binding requires model`;
     }
   } else if (binding.kind === "provider_default") {
-    if (!binding.target?.peer) {
-      return `${label} provider_default binding requires target.peer`;
-    }
+    const tErr = validateTarget(binding.target, label);
+    if (tErr) return tErr;
   }
   return null;
 }
@@ -103,6 +145,12 @@ export function validateRoleDocument(doc, expectedAdapterId) {
         code: "INVALID_ROLE_CONFIG",
         error: `Role "${roleName}" has invalid cardinality "${entry?.cardinality}"`,
       };
+    }
+    const allowedRole = ALLOWED_ROLE_KEYS[entry.cardinality];
+    for (const k of Object.keys(entry)) {
+      if (!allowedRole.has(k)) {
+        return { ok: false, code: "INVALID_ROLE_CONFIG", error: `Role "${roleName}" has unknown key "${k}"` };
+      }
     }
     if (entry.cardinality === "scalar") {
       const err = validateBinding(entry.binding, `roles.${roleName}.binding`);

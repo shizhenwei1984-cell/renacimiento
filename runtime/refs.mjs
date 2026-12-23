@@ -147,7 +147,16 @@ export function listRegisteredInstallPaths(dataRoot) {
   const all = listRefs(dataRoot);
   const paths = new Set();
   for (const ref of all) {
-    if (ref.kind === "install" && typeof ref.targetPath === "string" && ref.targetPath) {
+    if (ref.kind !== "install") continue;
+    // Prefer individual owned entry paths so user's own sibling skills in the same skills root are NEVER excluded (C12)
+    if (Array.isArray(ref.entryPaths) && ref.entryPaths.length > 0) {
+      for (const ep of ref.entryPaths) {
+        if (typeof ep === "string" && ep) paths.add(path.resolve(ep));
+      }
+      if (typeof ref.bundleRoot === "string" && ref.bundleRoot) {
+        paths.add(path.resolve(ref.bundleRoot));
+      }
+    } else if (typeof ref.targetPath === "string" && ref.targetPath) {
       paths.add(path.resolve(ref.targetPath));
     }
   }

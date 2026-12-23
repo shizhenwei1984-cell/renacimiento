@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { loadAdapter } from "../runtime/discovery.mjs";
+import { discoverManifests, loadAdapter } from "../runtime/discovery.mjs";
 import { resolveDataRoot } from "../runtime/ledger-store.mjs";
 import { addRef, listRefs, removeRef } from "../runtime/refs.mjs";
 import { buildImmutableBundle, garbageCollectBundles, verifyImmutableBundle } from "./bundle.mjs";
@@ -14,7 +14,7 @@ import {
   writeOwnershipMarker,
 } from "./safety.mjs";
 import { loadMergedLoaderRoots, selectInstallRoots, verifyGitIgnored } from "./targets.mjs";
-import { runSwapTransaction, updateActiveMap } from "./transaction.mjs";
+import { listIncompleteJournals, readActiveMap, recoverJournalIfPresent, runSwapTransaction, updateActiveMap } from "./transaction.mjs";
 
 function makeInstallId({ targetDir, installMode, adapterId, prefix, profile }) {
   return crypto
@@ -24,17 +24,24 @@ function makeInstallId({ targetDir, installMode, adapterId, prefix, profile }) {
     .slice(0, 16);
 }
 
-function txKeyForTarget(targetDir) {
-  return crypto.createHash("sha256").update(path.resolve(targetDir)).digest("hex").slice(0, 12);
+function txKeyForInstall({ targetDir, installMode, adapterId, prefix, profile }) {
+  return makeInstallId({ targetDir, installMode, adapterId, prefix, profile }).slice(0, 12);
 }
 
-/**
- * Unified (default, adapterId=null) or pinned (adapterId=<id>) safe installation.
- * - Uses immutable content-addressed bundle (0 broken links)
- * - Preserves verbatim frontmatter (including disable-model-invocation: true)
- * - Uses crash-safe per-FS journaled swap transactions
- * - Tracks install & attachment refs in <dataRoot>/refs/<rev>/
- */
+export function resolveDefaultTargetDir(repoRoot, { scope = "user", projectRoot = process.cwd() } = {}) {
+  const loaders = loadMergedLoaderRoots(repoRoot, { scope, projectRoot });
+  const sel = selectInstallRoots(loaders);
+  return { destRoot: sel.selectedRoots[0] ?? null, warnings: sel.warnings };
+}
+
+export function resolveEffectivePrefix(repoRoot, { adapterId = null, prefix = undefined } = {}) {
+  if (prefix !== undefined) return prefix;
+  if (!adapterId) return "rn-";
+  const { manifests } = discoverManifests(repoRoot, { includeFixtures: true });
+  const entry = manifests.get(adapterId);
+  return entry?.manifest?.defaultPrefix ?? `${adapterId}-`;
+}
+
 export async function installDistribution({
   repoRoot,
   adapterId = null,
@@ -68,17 +75,16 @@ export async function installDistribution({
   let destRoot = targetDir;
   let selectionWarnings = [];
   if (!destRoot) {
-    const loaders = loadMergedLoaderRoots(repoRoot, { scope, projectRoot });
-    const sel = selectInstallRoots(loaders);
+    const sel = resolveDefaultTargetDir(repoRoot, { scope, projectRoot });
     selectionWarnings = sel.warnings;
-    if (sel.selectedRoots.length === 0) {
+    if (!sel.destRoot) {
       return { status: "REFUSED", code: "TARGET_NOT_FOUND", cliExit: 4, reason: "No target skill root discovered; pass --target" };
     }
-    destRoot = sel.selectedRoots[0];
+    destRoot = sel.destRoot;
   }
   destRoot = path.resolve(destRoot);
 
-  // 3. Project-scope self-contained install MUST be git-ignored (prevents blinding/source contamination)
+  // 3. Project-scope self-contained install MUST be git-ignored (checks enclosing git root, C10)
   if (scope === "project" && selfContained) {
     const ig = verifyGitIgnored(projectRoot, destRoot);
     if (!ig.ok) return { status: "REFUSED", ...ig };
@@ -97,6 +103,33 @@ export async function installDistribution({
     selfContained && scope === "project"
       ? path.join(projectRoot, ".renacimiento", "bundles")
       : path.join(dataRoot, "bundles");
+
+  const installId = makeInstallId({
+    targetDir: destRoot,
+    installMode,
+    adapterId: effectiveAdapterId,
+    prefix: effectivePrefix,
+    profile,
+  });
+  const txKey = txKeyForInstall({
+    targetDir: destRoot,
+    installMode,
+    adapterId: effectiveAdapterId,
+    prefix: effectivePrefix,
+    profile,
+  });
+
+  // Recover any interrupted journal for THIS EXACT (target, mode, adapter, prefix, profile) BEFORE preflight (C03)
+  const priorJournalPath = path.join(dataRoot, "state", `tx-${txKey}.journal.json`);
+  const rec = recoverJournalIfPresent(priorJournalPath);
+  if (rec && !rec.recovered) {
+    return {
+      status: rec.code === "USER_EDITED_TARGET" ? "REFUSED" : "RECOVERY_REQUIRED",
+      code: rec.code,
+      cliExit: rec.code === "USER_EDITED_TARGET" ? 4 : 6,
+      reason: rec.reason,
+    };
+  }
 
   const inventory = buildCanonicalInventory(repoRoot, resolvedAdapter);
   const plan = inventory.allSkills.map((skill) => {
@@ -138,22 +171,25 @@ export async function installDistribution({
     };
   }
 
-  // 5. Build immutable content-addressed bundle (outside scanned skill roots)
-  const bundle = buildImmutableBundle({
-    repoRoot,
-    bundlesParentDir,
-    adapterId: effectiveAdapterId,
-    explicitRevision: bundleRevision,
-  });
+  // 5. Build immutable content-addressed bundle (refuses reusing tampered bundle, C04)
+  let bundle;
+  try {
+    bundle = buildImmutableBundle({
+      repoRoot,
+      bundlesParentDir,
+      adapterId: effectiveAdapterId,
+      explicitRevision: bundleRevision,
+    });
+  } catch (err) {
+    return {
+      status: err.code === "USER_EDITED_TARGET" || err.code === "SYMLINK_COLLISION" ? "REFUSED" : "FAILED_ROLLED_BACK",
+      code: err.code ?? "INSTALL_ERROR",
+      cliExit: err.code === "USER_EDITED_TARGET" || err.code === "SYMLINK_COLLISION" ? 4 : 5,
+      reason: err.message,
+    };
+  }
 
   fs.mkdirSync(destRoot, { recursive: true });
-  const installId = makeInstallId({
-    targetDir: destRoot,
-    installMode,
-    adapterId: effectiveAdapterId,
-    prefix: effectivePrefix,
-    profile,
-  });
 
   // 6. Stage thin entries on the SAME filesystem as destRoot
   const stageRoot = fs.mkdtempSync(path.join(destRoot, `.renacimiento-stage-`));
@@ -189,14 +225,15 @@ export async function installDistribution({
     return { status: "FAILED_ROLLED_BACK", code: err.code ?? "INSTALL_ERROR", cliExit: 5, reason: err.message };
   }
 
-  // Track previous refs for this installId so we can remove old rev ref after commit
   const priorRefs = listRefs(dataRoot).filter((r) => r.kind === "install" && r.refId === `install-${installId}`);
+  const entryPaths = plan.map((p) => p.destDir);
 
   // 7. Execute crash-safe journaled swap transaction
   const tx = runSwapTransaction({
     dataRoot,
     targetDir: destRoot,
-    txKey: txKeyForTarget(destRoot),
+    txKey,
+    ownerMeta: { installMode, adapterId: effectiveAdapterId, prefix: effectivePrefix, profile },
     items: swapItems,
     stageRoot,
     faultAtSwapIndex,
@@ -209,6 +246,8 @@ export async function installDistribution({
         prefix: effectivePrefix,
         profile,
         targetPath: destRoot,
+        entryPaths,
+        expectedCount: plan.length,
         bundleRoot: bundle.bundleRoot,
       });
       for (const oldRef of priorRefs) {
@@ -236,11 +275,21 @@ export async function installDistribution({
     return tx;
   }
 
-  // 8. Process optional adapter attachments (--attach orca,paseo,t3-code) without duplicating 59 entries
+  // 8. Process attachments: explicit --attach OR automatic for pinned native_plugin / server_verified installs (C13)
+  const attachList = [...attach];
+  if (
+    resolvedAdapter &&
+    (resolvedAdapter.manifest.distributionMode === "native_plugin" ||
+      resolvedAdapter.manifest.distributionMode === "server_verified") &&
+    !attachList.includes(resolvedAdapter.id)
+  ) {
+    attachList.push(resolvedAdapter.id);
+  }
+
   const attachments = [];
   const warnings = [...selectionWarnings];
-  for (const attachId of attach) {
-    const attAdapter = await loadAdapter(repoRoot, attachId);
+  for (const attachId of attachList) {
+    const attAdapter = attachId === resolvedAdapter?.id ? resolvedAdapter : await loadAdapter(repoRoot, attachId);
     if (typeof attAdapter.driver.distribution?.attach === "function") {
       const attRes = await attAdapter.driver.distribution.attach({
         repoRoot,
@@ -248,6 +297,7 @@ export async function installDistribution({
         targetDir: destRoot,
         bundleRoot: bundle.bundleRoot,
         bundleRevision: bundle.bundleRevision,
+        env: process.env,
       });
       if (attRes.status === "BLOCKED") {
         return attRes;
@@ -259,6 +309,8 @@ export async function installDistribution({
         adapterId: attachId,
         targetPath: destRoot,
         bundleRoot: bundle.bundleRoot,
+        pluginDir: attRes.pluginDir ?? null,
+        registrationFile: attRes.registrationFile ?? null,
       });
       attachments.push({ adapterId: attachId, ...attRes });
     }
@@ -285,21 +337,32 @@ export async function installDistribution({
 }
 
 export function doctorDistribution({
+  repoRoot = null,
   targetDir,
   dataRoot = resolveDataRoot(),
   adapterId = null,
-  prefix = "rn-",
+  prefix = undefined,
   installMode = null,
   profile = null,
 }) {
   const issues = [];
   let ownedCount = 0;
   let bundleRoot = null;
-  if (!fs.existsSync(targetDir)) {
+  const effectivePrefix = prefix !== undefined ? prefix : repoRoot ? resolveEffectivePrefix(repoRoot, { adapterId }) : adapterId ? `${adapterId}-` : "rn-";
+
+  if (!targetDir || !fs.existsSync(targetDir)) {
     return { ok: false, cliExit: 1, ownedCount: 0, issues: [`Target directory missing: ${targetDir}`] };
   }
 
+  // Flag any interrupted/unrecovered swap journals (C03)
+  const incompleteJournals = listIncompleteJournals(dataRoot, targetDir);
+  if (incompleteJournals.length > 0) {
+    issues.push(`Incomplete installation transaction journal(s) detected (${incompleteJournals.length}); recovery required`);
+  }
+
   const expectedMode = installMode ?? (adapterId ? "pinned" : "unified");
+  const seenEntries = new Set();
+
   for (const entry of fs.readdirSync(targetDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const full = path.join(targetDir, entry.name);
@@ -314,14 +377,15 @@ export function doctorDistribution({
     }
     if (
       (marker.adapterId ?? null) !== (adapterId ?? null) ||
-      marker.prefix !== prefix ||
+      marker.prefix !== effectivePrefix ||
       marker.installMode !== expectedMode ||
       (marker.profile ?? null) !== (profile ?? null)
     ) {
       continue;
     }
     ownedCount += 1;
-    const check = inspectTargetSafety(full, adapterId, prefix, {
+    seenEntries.add(path.resolve(full));
+    const check = inspectTargetSafety(full, adapterId, effectivePrefix, {
       expectedInstallMode: expectedMode,
       expectedProfile: profile,
     });
@@ -329,14 +393,39 @@ export function doctorDistribution({
       issues.push(`${entry.name}: ${check.code} (${check.reason})`);
     }
     if (!bundleRoot && marker.bundleRevision) {
-      const ref = listRefs(dataRoot, marker.bundleRevision).find((r) => r.kind === "install" && r.targetPath === path.resolve(targetDir));
+      const ref = listRefs(dataRoot, marker.bundleRevision).find(
+        (r) => r.kind === "install" && r.targetPath === path.resolve(targetDir)
+      );
       if (ref?.bundleRoot) bundleRoot = ref.bundleRoot;
     }
   }
 
   if (ownedCount === 0) {
-    issues.push(`No installed skills found for mode=${expectedMode} adapter=${adapterId} prefix=${prefix}`);
+    issues.push(`No installed skills found for mode=${expectedMode} adapter=${adapterId} prefix=${effectivePrefix}`);
   }
+
+  // Verify complete expected inventory against active-map & install ref (catches half-installs & missing entries, C03)
+  const activeMap = readActiveMap(dataRoot);
+  for (const [entryPath, meta] of Object.entries(activeMap.entries ?? {})) {
+    if (
+      path.dirname(path.resolve(entryPath)) === path.resolve(targetDir) &&
+      meta.installMode === expectedMode &&
+      (meta.adapterId ?? null) === (adapterId ?? null) &&
+      meta.prefix === effectivePrefix &&
+      (meta.profile ?? null) === (profile ?? null) &&
+      !seenEntries.has(path.resolve(entryPath))
+    ) {
+      issues.push(`Missing expected installed entry: ${path.basename(entryPath)}`);
+    }
+  }
+
+  if (repoRoot) {
+    const expectedTotal = buildCanonicalInventory(repoRoot, null).allSkills.length;
+    if (ownedCount > 0 && ownedCount < expectedTotal) {
+      issues.push(`Incomplete installation: found ${ownedCount}/${expectedTotal} expected entries`);
+    }
+  }
+
   if (bundleRoot) {
     const bCheck = verifyImmutableBundle(bundleRoot);
     if (!bCheck.ok) {
@@ -348,24 +437,69 @@ export function doctorDistribution({
 }
 
 export function uninstallDistribution({
-  targetDir,
+  repoRoot = null,
+  targetDir = null,
+  projectRoot = process.cwd(),
+  scope = "user",
   dataRoot = resolveDataRoot(),
   adapterId = null,
-  prefix = "rn-",
+  prefix = undefined,
   installMode = null,
   profile = null,
+  detach = [],
   dryRun = false,
 }) {
-  if (!fs.existsSync(targetDir)) {
-    return { status: "UNINSTALLED", cliExit: 0, removedCount: 0 };
+  let destRoot = targetDir;
+  if (!destRoot && repoRoot) {
+    destRoot = resolveDefaultTargetDir(repoRoot, { scope, projectRoot }).destRoot;
   }
+  if (!destRoot || !fs.existsSync(destRoot)) {
+    return { status: "UNINSTALLED", cliExit: 0, removedCount: 0, detached: [] };
+  }
+  destRoot = path.resolve(destRoot);
   const expectedMode = installMode ?? (adapterId ? "pinned" : "unified");
+  const effectivePrefix = prefix !== undefined ? prefix : repoRoot ? resolveEffectivePrefix(repoRoot, { adapterId }) : adapterId ? `${adapterId}-` : "rn-";
+
+  const installId = makeInstallId({
+    targetDir: destRoot,
+    installMode: expectedMode,
+    adapterId,
+    prefix: effectivePrefix,
+    profile,
+  });
+
+  // Detach-only mode: remove ONLY the requested adapter attachment(s), NEVER the 59 skill entries (C05)
+  if (Array.isArray(detach) && detach.length > 0) {
+    const detached = [];
+    const allRefs = listRefs(dataRoot);
+    for (const detachId of detach) {
+      const matching = allRefs.filter(
+        (r) => r.kind === "attachment" && r.adapterId === detachId && (!destRoot || r.targetPath === destRoot)
+      );
+      if (dryRun) {
+        detached.push({ adapterId: detachId, wouldRemove: matching.length });
+        continue;
+      }
+      for (const ref of matching) {
+        if (ref.pluginDir && fs.existsSync(ref.pluginDir)) {
+          fs.rmSync(ref.pluginDir, { recursive: true, force: true });
+        }
+        if (ref.registrationFile && fs.existsSync(ref.registrationFile)) {
+          fs.unlinkSync(ref.registrationFile);
+        }
+        removeRef(dataRoot, ref.rev, ref.refId);
+      }
+      detached.push({ adapterId: detachId, removedRefs: matching.length });
+    }
+    return { status: dryRun ? "DRY_RUN" : "DETACHED", cliExit: 0, removedCount: 0, detached };
+  }
+
   const toRemove = [];
   const bundleRevs = new Set();
 
-  for (const entry of fs.readdirSync(targetDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of fs.readdirSync(destRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-    const full = path.join(targetDir, entry.name);
+    const full = path.join(destRoot, entry.name);
     const markerPath = path.join(full, OWNER_MARKER_FILE);
     if (!fs.existsSync(markerPath)) continue;
     let marker;
@@ -376,11 +510,11 @@ export function uninstallDistribution({
     }
     if (
       (marker.adapterId ?? null) === (adapterId ?? null) &&
-      marker.prefix === prefix &&
+      marker.prefix === effectivePrefix &&
       marker.installMode === expectedMode &&
       (marker.profile ?? null) === (profile ?? null)
     ) {
-      const check = inspectTargetSafety(full, adapterId, prefix, {
+      const check = inspectTargetSafety(full, adapterId, effectivePrefix, {
         expectedInstallMode: expectedMode,
         expectedProfile: profile,
       });
@@ -400,13 +534,6 @@ export function uninstallDistribution({
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
-  const installId = makeInstallId({
-    targetDir,
-    installMode: expectedMode,
-    adapterId,
-    prefix,
-    profile,
-  });
   for (const rev of bundleRevs) {
     removeRef(dataRoot, rev, `install-${installId}`);
   }
@@ -433,7 +560,6 @@ export function packDistribution({ repoRoot, adapterId = null, outDir }) {
   return { status: "PACKED", cliExit: 0, ...bundle };
 }
 
-// Backwards-compatible Slice 1 entrypoints backed by the hardened Slice 2 engine
 export async function installAdapter({
   repoRoot,
   adapter,
@@ -452,12 +578,12 @@ export async function installAdapter({
   });
 }
 
-export function doctorInstallation({ targetDir, adapterId, prefix }) {
+export function doctorInstallation({ targetDir, adapterId, prefix, repoRoot = null }) {
   const dataRoot = path.join(path.dirname(path.resolve(targetDir)), ".renacimiento-data");
-  return doctorDistribution({ targetDir, dataRoot, adapterId, prefix, installMode: "pinned" });
+  return doctorDistribution({ repoRoot, targetDir, dataRoot, adapterId, prefix, installMode: "pinned" });
 }
 
-export function uninstallAdapter({ targetDir, adapterId, prefix }) {
+export function uninstallAdapter({ targetDir, adapterId, prefix, repoRoot = null }) {
   const dataRoot = path.join(path.dirname(path.resolve(targetDir)), ".renacimiento-data");
-  return uninstallDistribution({ targetDir, dataRoot, adapterId, prefix, installMode: "pinned" });
+  return uninstallDistribution({ repoRoot, targetDir, dataRoot, adapterId, prefix, installMode: "pinned" });
 }

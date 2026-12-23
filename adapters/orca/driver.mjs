@@ -69,7 +69,15 @@ export function createDriver({ manifest }) {
       };
     },
 
-    async launchGroup({ effectKey, orderedSeats = [], hostPort = null, orcaBin = null, workspaceRoot = process.cwd() }) {
+    async launchGroup({
+      effectKey,
+      orderedSeats = [],
+      placement = "independent_placed",
+      runStorageDir = null,
+      hostPort = null,
+      orcaBin = null,
+      workspaceRoot = process.cwd(),
+    }) {
       // Orca rejects --effort without --model
       for (const seat of orderedSeats) {
         if (seat.effort && !seat.model) {
@@ -112,6 +120,9 @@ export function createDriver({ manifest }) {
       }
       const runObj = JSON.parse(runRes.stdout);
 
+      const briefsDir = runStorageDir ? path.join(runStorageDir, "orca-briefs", effectKey) : null;
+      if (briefsDir) fs.mkdirSync(briefsDir, { recursive: true });
+
       const admissions = [];
       for (const seat of batch) {
         const taskRes = await hostPort.process.run({
@@ -131,9 +142,18 @@ export function createDriver({ manifest }) {
           "--task",
           taskObj.taskId,
           "--worktree",
-          "new-child",
+          placement === "shared" ? "shared" : "new-child",
           "--json",
         ];
+        if (seat.goal) {
+          if (briefsDir) {
+            const briefFile = path.join(briefsDir, `${seat.seatId}.md`);
+            fs.writeFileSync(briefFile, seat.goal, "utf8");
+            startArgs.push("--prompt-file", briefFile);
+          } else {
+            startArgs.push("--prompt", seat.goal);
+          }
+        }
         if (seat.model) startArgs.push("--model", seat.model);
         if (seat.effort) startArgs.push("--effort", seat.effort);
 
@@ -157,7 +177,7 @@ export function createDriver({ manifest }) {
           dispatchId: disp.dispatchId,
           deliveryId: disp.dispatchId,
           workingDirectory: disp.worktreePath ?? null,
-          effectiveAuthority: seat.authority ?? "write_isolated",
+          effectiveAuthority: seat.authority ?? (placement === "shared" ? "read_only_audited" : "write_isolated"),
           effectiveModel: seat.model ?? null,
         });
       }

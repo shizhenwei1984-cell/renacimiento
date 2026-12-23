@@ -210,9 +210,28 @@ export function resolveActiveAde({
     const entry = manifests.get(adapterId);
     const mcpMatches = matches.filter((m) => m.tier === "session_mcp");
     const envMatches = matches.filter((m) => m.tier === "session_env");
+    const autoBindRoutes = new Set(matches.map((m) => m.route));
+    const declaredRoutes = listDeclaredRoutes(entry.manifest);
 
     let chosenRoute = explicitRoute ?? null;
-    if (!chosenRoute) {
+    if (chosenRoute) {
+      if (!declaredRoutes.includes(chosenRoute)) {
+        return {
+          status: "BLOCKED",
+          code: "HOST_CAPABILITY_MISSING",
+          cliExit: 3,
+          reason: `Adapter "${adapterId}" does not declare route "${chosenRoute}". Declared: ${declaredRoutes.join(", ")}`,
+        };
+      }
+      if (!autoBindRoutes.has(chosenRoute)) {
+        return {
+          status: "BLOCKED",
+          code: "HOST_CAPABILITY_MISSING",
+          cliExit: 3,
+          reason: `Route "${chosenRoute}" on "${adapterId}" is not auto-bindable at Tier 1; pass explicit --adapter ${adapterId} --route ${chosenRoute}`,
+        };
+      }
+    } else {
       if (mcpMatches.length === 1) {
         chosenRoute = mcpMatches[0].route;
       } else if (mcpMatches.length > 1) {
@@ -300,7 +319,30 @@ export function resolveActiveAde({
         };
       }
       const declaredRoutes = listDeclaredRoutes(entry.manifest);
-      const route = explicitRoute ?? raw.route ?? (declaredRoutes.length === 1 ? declaredRoutes[0] : "default");
+      const requestedRoute = explicitRoute ?? raw.route ?? null;
+      let route = requestedRoute;
+      if (route) {
+        if (declaredRoutes.length > 0 && !declaredRoutes.includes(route)) {
+          return {
+            status: "BLOCKED",
+            code: "HOST_CAPABILITY_MISSING",
+            cliExit: 3,
+            reason: `Adapter "${raw.defaultAdapter}" does not declare route "${route}". Declared: ${declaredRoutes.join(", ")}`,
+          };
+        }
+      } else if (declaredRoutes.length === 1) {
+        route = declaredRoutes[0];
+      } else if (declaredRoutes.length > 1) {
+        return {
+          status: "BLOCKED",
+          code: "AMBIGUOUS_ACTIVE_ADE",
+          cliExit: 3,
+          reason: `Adapter "${raw.defaultAdapter}" has multiple routes (${declaredRoutes.join(", ")}); specify --route <r> or configure route in .renacimiento/ade.json`,
+          routes: declaredRoutes,
+        };
+      } else {
+        route = "default";
+      }
       return {
         status: "RESOLVED",
         code: null,
