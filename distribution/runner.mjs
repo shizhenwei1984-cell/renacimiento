@@ -105,7 +105,7 @@ export async function installAdapter({
         });
         fs.writeFileSync(path.join(stagedDir, "SKILL.md"), stubContent, "utf8");
       } else {
-        // owned_tree (or native_plugin / server_registered fallback) copies full tree preserving scripts/modes
+        // owned_tree (or native_plugin / server_verified fallback) copies full tree preserving scripts/modes
         copyTreePreservingMode(item.skill.sourceDir, stagedDir);
         rewriteOwnedTreeFrontmatter(path.join(stagedDir, "SKILL.md"), item.installedName, adapter, bundleRevision);
       }

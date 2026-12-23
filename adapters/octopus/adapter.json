@@ -1,8 +1,8 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "id": "octopus",
   "displayName": "Octopus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "defaultPrefix": "octopus-",
   "driverEntry": "./driver.mjs",
   "distributionMode": "owned_tree",
@@ -12,6 +12,17 @@
     "dispatch": "./docs/dispatch.md",
     "roleConfig": "./docs/role-config.md",
     "runtime": "./docs/runtime.md"
+  },
+  "detection": {
+    "rules": [
+      {
+        "route": "attached_mcp",
+        "tier": "session_mcp",
+        "mcpServer": "octopus-collab",
+        "mcpRequiredTools": ["batch_open", "batch_seal", "delegate_task", "list_peers"],
+        "autoBindAllowed": true
+      }
+    ]
   },
   "extensions": {
     "transport": "octopus-collab-mcp",

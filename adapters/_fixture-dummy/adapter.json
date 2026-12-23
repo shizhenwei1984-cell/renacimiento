@@ -1,8 +1,8 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "id": "_fixture-dummy",
   "displayName": "Fixture Dummy ADE",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "defaultPrefix": "dummy-",
   "driverEntry": "./driver.mjs",
   "distributionMode": "pointer_stub",
@@ -12,5 +12,8 @@
     "dispatch": "./docs/dispatch.md",
     "roleConfig": "./docs/role-config.md",
     "runtime": "./docs/runtime.md"
+  },
+  "detection": {
+    "rules": []
   }
 }

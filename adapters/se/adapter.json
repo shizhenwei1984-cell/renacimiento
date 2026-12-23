@@ -1,8 +1,8 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "id": "se",
   "displayName": "Super Engineering",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "defaultPrefix": "se-",
   "driverEntry": "./driver.mjs",
   "distributionMode": "pointer_stub",
@@ -13,6 +13,22 @@
     "roleConfig": "./docs/role-config.md",
     "runtime": "./docs/runtime.md"
   },
+  "detection": {
+    "rules": [
+      {
+        "route": "host_cli",
+        "tier": "session_env",
+        "envPresent": ["SUPER_ENGINEERING_TERMINAL_ID", "SUPER_ENGINEERING_INSTANCE_ID"],
+        "autoBindAllowed": true
+      }
+    ]
+  },
+  "hostProcessEnv": [
+    "SUPER_ENGINEERING_TERMINAL_ID",
+    "SUPER_ENGINEERING_INSTANCE_ID",
+    "SUPER_ENGINEERING_WORKTREE_PATH",
+    "RENACIMIENTO_SE_BIN"
+  ],
   "extensions": {
     "transport": "se-cli",
     "maxTeamRoles": 8,

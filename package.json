@@ -1,0 +1,16 @@
+{
+  "name": "renacimiento",
+  "version": "0.2.0",
+  "description": "Harness-agnostic portable engineering skills with multi-ADE adaptation",
+  "type": "module",
+  "bin": {
+    "renacimiento": "./bin/renacimiento.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "verify": "node scripts/run-tests.mjs && node scripts/verify-adapters.mjs && python3 scripts/verify-harness-free.py"
+  }
+}

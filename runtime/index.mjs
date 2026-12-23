@@ -1,4 +1,11 @@
 export {
+  CODES,
+  getCodeMeta,
+  isKnownCode,
+  allCodes,
+} from "./codes.mjs";
+
+export {
   createEntryContext,
   resolveSkillTarget,
   resolveTransitiveSkillGraph,
@@ -28,6 +35,10 @@ export {
 } from "./briefs.mjs";
 
 export {
+  VALID_DIST_MODES,
   validateAdapterManifest,
+  validateCrossAdapterDetection,
+  discoverManifests,
+  loadAdapter,
   discoverAdapters,
 } from "./discovery.mjs";

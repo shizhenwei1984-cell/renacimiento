@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Verifies all directory-discovered ADE adapters under adapters/<id>/:
- * 1. Manifest schema validity & referenced local files exist inside own directory
- * 2. Zero cross-adapter references (adapters/A never imports/references adapters/B)
+ * 1. Manifest schema v2 validity, no-symlink containment & referenced local files exist inside own directory
+ * 2. Cross-adapter detection overlap checks & zero cross-adapter references
  * 3. Transitive skill/playbook graph integrity (58 skills, 22 playbooks, 0 unresolved links)
  * 4. Installed-tree E2E check in an isolated temp directory (install -> doctor -> uninstall)
  */
@@ -14,10 +14,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   createEntryContext,
-  discoverAdapters,
+  discoverManifests,
+  loadAdapter,
   loadOperationsContract,
   resolveTransitiveSkillGraph,
   validateAdapterManifest,
+  validateCrossAdapterDetection,
 } from "../runtime/index.mjs";
 import {
   doctorInstallation,
@@ -32,6 +34,7 @@ function walkFiles(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules" || entry.name === ".git") continue;
     const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) out.push(...walkFiles(full));
     else out.push(full);
   }
@@ -48,19 +51,34 @@ async function main() {
     errors.push(`[operations] ${err.message}`);
   }
 
-  // 2. Discover adapters dynamically
-  const adapters = await discoverAdapters(REPO_ROOT);
-  if (adapters.size === 0) {
+  // 2. Discover manifests lazily (pure JSON, zero JS import)
+  const { manifests, errors: manifestErrorsMap } = discoverManifests(REPO_ROOT, { includeFixtures: true });
+  for (const [id, errs] of manifestErrorsMap.entries()) {
+    for (const e of errs) errors.push(`[manifest:${id}] ${e}`);
+  }
+  if (manifests.size === 0) {
     errors.push("[adapters] no adapters discovered under adapters/");
   }
 
-  const adapterIds = [...adapters.keys()].sort();
+  // 3. Cross-adapter detection overlap check
+  const overlapErrors = validateCrossAdapterDetection([...manifests.values()].map((m) => m.manifest));
+  for (const e of overlapErrors) errors.push(`[detection-overlap] ${e}`);
 
-  for (const [id, adapter] of adapters.entries()) {
+  const adapterIds = [...manifests.keys()].sort();
+
+  for (const id of adapterIds) {
+    let adapter;
+    try {
+      adapter = await loadAdapter(REPO_ROOT, id);
+    } catch (err) {
+      errors.push(`[load:${id}] ${err.message}`);
+      continue;
+    }
+
     const manifestErrors = validateAdapterManifest(adapter.manifest, id);
     for (const e of manifestErrors) errors.push(`[manifest:${id}] ${e}`);
 
-    // Verify all referenced files exist strictly inside adapters/<id>/
+    // Verify all referenced files exist strictly inside adapters/<id>/ with no symlinks
     const relRefs = [
       adapter.manifest.driverEntry,
       adapter.manifest.setupSkill,
@@ -73,6 +91,8 @@ async function main() {
       const rel = path.relative(adapter.dir, abs);
       if (rel.startsWith("..") || path.isAbsolute(rel) || !fs.existsSync(abs)) {
         errors.push(`[files:${id}] missing or out-of-scope reference: ${ref}`);
+      } else if (fs.lstatSync(abs).isSymbolicLink()) {
+        errors.push(`[files:${id}] symlink reference forbidden: ${ref}`);
       }
     }
 
@@ -132,7 +152,7 @@ async function main() {
   }
 
   console.log(
-    `PASS: verified ${adapters.size} adapter(s) [${adapterIds.join(", ")}] (manifests, isolation, transitive skill graph, install/doctor/uninstall).`
+    `PASS: verified ${adapterIds.length} adapter(s) [${adapterIds.join(", ")}] (v2 manifests, overlap, isolation, transitive skill graph, install/doctor/uninstall).`
   );
 }
 

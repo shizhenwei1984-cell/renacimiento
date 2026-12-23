@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "renacimiento ADE Adapter Manifest",
+  "title": "renacimiento ADE Adapter Manifest (v2)",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -13,18 +13,19 @@
     "distributionMode",
     "allowUserDefaultRoles",
     "setupSkill",
-    "docs"
+    "docs",
+    "detection"
   ],
   "properties": {
-    "schemaVersion": { "type": "integer", "const": 1 },
+    "schemaVersion": { "type": "integer", "const": 2 },
     "id": { "type": "string", "pattern": "^[a-z0-9_][a-z0-9_-]*$" },
     "displayName": { "type": "string", "minLength": 1 },
     "version": { "type": "string", "minLength": 1 },
-    "defaultPrefix": { "type": "string" },
+    "defaultPrefix": { "type": "string", "pattern": "^$|^[a-z0-9][a-z0-9_-]*$" },
     "driverEntry": { "type": "string", "minLength": 1 },
     "distributionMode": {
       "type": "string",
-      "enum": ["pointer_stub", "owned_tree", "native_plugin", "server_registered"]
+      "enum": ["pointer_stub", "owned_tree", "native_plugin", "server_verified"]
     },
     "allowUserDefaultRoles": { "type": "boolean" },
     "setupSkill": { "type": "string", "minLength": 1 },
@@ -36,6 +37,52 @@
         "dispatch": { "type": "string", "minLength": 1 },
         "roleConfig": { "type": "string", "minLength": 1 },
         "runtime": { "type": "string", "minLength": 1 }
+      }
+    },
+    "detection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rules"],
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["route", "tier", "autoBindAllowed"],
+            "properties": {
+              "route": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+              "tier": { "type": "string", "enum": ["session_mcp", "session_env"] },
+              "envPresent": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "^[A-Z0-9_]+$" }
+              },
+              "mcpServer": { "type": "string", "minLength": 1 },
+              "mcpRequiredTools": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "autoBindAllowed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "hostProcessEnv": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Z0-9_]+$" }
+    },
+    "harnessRoots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["loaderId", "scope", "roots"],
+        "properties": {
+          "loaderId": { "type": "string", "minLength": 1 },
+          "scope": { "type": "string", "enum": ["user", "project"] },
+          "roots": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+        }
       }
     },
     "extensions": { "type": "object" }
