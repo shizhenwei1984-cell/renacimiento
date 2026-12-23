@@ -1,15 +1,94 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "renacimiento ADE Role Configuration",
+  "title": "renacimiento ADE Role Configuration (Strict)",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "adapterId", "budget", "roles"],
   "properties": {
     "schemaVersion": { "type": "integer", "const": 1 },
-    "adapterId": { "type": "string", "minLength": 1 },
-    "profile": { "type": "string" },
-    "projectIdentity": { "type": "string" },
+    "adapterId": { "type": "string", "pattern": "^[a-z0-9_][a-z0-9_-]*$" },
+    "profile": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+    "projectIdentity": { "type": "string", "minLength": 1 },
     "budget": { "type": "string", "enum": ["large", "medium", "small"] },
-    "roles": { "type": "object" }
+    "roles": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cardinality", "binding"],
+            "properties": {
+              "cardinality": { "const": "scalar" },
+              "binding": { "$ref": "#/$defs/RoleBinding" },
+              "budgetFixed": { "type": "boolean" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cardinality", "seats"],
+            "properties": {
+              "cardinality": { "const": "seat_list" },
+              "seats": { "type": "array", "items": { "$ref": "#/$defs/RoleBinding" } }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cardinality", "pool"],
+            "properties": {
+              "cardinality": { "const": "preference_pool" },
+              "pool": { "type": "array", "items": { "$ref": "#/$defs/RoleBinding" } }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "RoleTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["peer"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "peer": { "type": "string", "minLength": 1 },
+        "providerInstance": { "type": "string", "minLength": 1 }
+      }
+    },
+    "RoleBinding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "target", "model"],
+          "properties": {
+            "kind": { "const": "explicit" },
+            "target": { "$ref": "#/$defs/RoleTarget" },
+            "model": { "type": "string", "minLength": 1 },
+            "options": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "target"],
+          "properties": {
+            "kind": { "const": "provider_default" },
+            "target": { "$ref": "#/$defs/RoleTarget" },
+            "options": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "inherit_parent" }
+          }
+        }
+      ]
+    }
   }
 }

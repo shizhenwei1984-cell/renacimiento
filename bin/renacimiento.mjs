@@ -12,6 +12,7 @@ import {
   runVerifyCommand,
 } from "../cli/commands/distribution.mjs";
 import { runResolveAdeCommand } from "../cli/commands/resolve-ade.mjs";
+import { runSetupCommand } from "../cli/commands/setup.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -70,11 +71,13 @@ async function main() {
     res = runVerifyCommand({ repoRoot: REPO_ROOT });
   } else if (command === "pack") {
     res = runPackCommand({ repoRoot: REPO_ROOT, flags });
+  } else if (command === "setup") {
+    res = await runSetupCommand({ repoRoot: REPO_ROOT, subcommand, flags, stdinText });
   } else {
     res = {
       status: "ERROR",
       cliExit: 2,
-      reason: `Unknown command "${command ?? ""}". Available: resolve-ade, install, uninstall, doctor, verify, pack, dispatch`,
+      reason: `Unknown command "${command ?? ""}". Available: resolve-ade, install, uninstall, doctor, setup, verify, pack, dispatch`,
     };
   }
 

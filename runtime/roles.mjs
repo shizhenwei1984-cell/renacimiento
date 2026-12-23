@@ -2,29 +2,83 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { checkProjectTrust } from "./trust.mjs";
+
 const VALID_BUDGETS = new Set(["large", "medium", "small"]);
-const FORBIDDEN_PROJECT_TRUST_KEYS = new Set([
+const VALID_CARDINALITIES = new Set(["scalar", "seat_list", "preference_pool"]);
+const VALID_BINDING_KINDS = new Set(["explicit", "provider_default", "inherit_parent"]);
+const ALLOWED_TOP_KEYS = new Set(["schemaVersion", "adapterId", "profile", "projectIdentity", "budget", "roles"]);
+
+const FORBIDDEN_AUTHORITY_KEYS = new Set([
   "trustOverride",
   "allowBypass",
+  "permission",
   "permissionOverride",
+  "customEndpoint",
+  "credentials",
   "untrustedProviders",
 ]);
 
-function validateRoleDocument(doc, expectedAdapterId, isProjectScoped) {
+function findForbiddenAuthorityKey(node, trail = "") {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      const hit = findForbiddenAuthorityKey(node[i], `${trail}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    const nextTrail = trail ? `${trail}.${k}` : k;
+    if (FORBIDDEN_AUTHORITY_KEYS.has(k)) {
+      return nextTrail;
+    }
+    const hit = findForbiddenAuthorityKey(v, nextTrail);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function validateBinding(binding, label) {
+  if (!binding || typeof binding !== "object" || Array.isArray(binding)) {
+    return `${label} must be an object`;
+  }
+  if (!VALID_BINDING_KINDS.has(binding.kind)) {
+    return `${label}.kind "${binding.kind}" is invalid`;
+  }
+  if (binding.kind === "explicit") {
+    if (!binding.target?.peer || typeof binding.model !== "string" || !binding.model) {
+      return `${label} explicit binding requires target.peer and model`;
+    }
+  } else if (binding.kind === "provider_default") {
+    if (!binding.target?.peer) {
+      return `${label} provider_default binding requires target.peer`;
+    }
+  }
+  return null;
+}
+
+export function validateRoleDocument(doc, expectedAdapterId) {
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
     return { ok: false, code: "INVALID_ROLE_CONFIG", error: "Role config must be a JSON object" };
   }
-  if (isProjectScoped) {
-    for (const key of Object.keys(doc)) {
-      if (FORBIDDEN_PROJECT_TRUST_KEYS.has(key)) {
-        return {
-          ok: false,
-          code: "TRUST_EXPANSION_FORBIDDEN",
-          error: `Project role config cannot set trust-expanding field "${key}"`,
-        };
-      }
+
+  // Deep recursive authority/trust-ceiling scan across the entire document tree (fixes B12)
+  const forbiddenPath = findForbiddenAuthorityKey(doc);
+  if (forbiddenPath) {
+    return {
+      ok: false,
+      code: "TRUST_EXPANSION_FORBIDDEN",
+      error: `Role config cannot set authority-expanding key at "${forbiddenPath}"`,
+    };
+  }
+
+  for (const k of Object.keys(doc)) {
+    if (!ALLOWED_TOP_KEYS.has(k)) {
+      return { ok: false, code: "INVALID_ROLE_CONFIG", error: `Unknown top-level key "${k}"` };
     }
   }
+
   if (doc.schemaVersion !== 1) {
     return { ok: false, code: "INVALID_ROLE_CONFIG", error: "schemaVersion must be 1" };
   }
@@ -41,6 +95,37 @@ function validateRoleDocument(doc, expectedAdapterId, isProjectScoped) {
   if (!doc.roles || typeof doc.roles !== "object" || Array.isArray(doc.roles)) {
     return { ok: false, code: "INVALID_ROLE_CONFIG", error: "roles must be an object" };
   }
+
+  for (const [roleName, entry] of Object.entries(doc.roles)) {
+    if (!entry || typeof entry !== "object" || !VALID_CARDINALITIES.has(entry.cardinality)) {
+      return {
+        ok: false,
+        code: "INVALID_ROLE_CONFIG",
+        error: `Role "${roleName}" has invalid cardinality "${entry?.cardinality}"`,
+      };
+    }
+    if (entry.cardinality === "scalar") {
+      const err = validateBinding(entry.binding, `roles.${roleName}.binding`);
+      if (err) return { ok: false, code: "INVALID_ROLE_CONFIG", error: err };
+    } else if (entry.cardinality === "seat_list") {
+      if (!Array.isArray(entry.seats)) {
+        return { ok: false, code: "INVALID_ROLE_CONFIG", error: `roles.${roleName}.seats must be an array` };
+      }
+      for (let i = 0; i < entry.seats.length; i += 1) {
+        const err = validateBinding(entry.seats[i], `roles.${roleName}.seats[${i}]`);
+        if (err) return { ok: false, code: "INVALID_ROLE_CONFIG", error: err };
+      }
+    } else if (entry.cardinality === "preference_pool") {
+      if (!Array.isArray(entry.pool)) {
+        return { ok: false, code: "INVALID_ROLE_CONFIG", error: `roles.${roleName}.pool must be an array` };
+      }
+      for (let i = 0; i < entry.pool.length; i += 1) {
+        const err = validateBinding(entry.pool[i], `roles.${roleName}.pool[${i}]`);
+        if (err) return { ok: false, code: "INVALID_ROLE_CONFIG", error: err };
+      }
+    }
+  }
+
   return { ok: true };
 }
 
@@ -57,7 +142,7 @@ function readWholeDoc(filePath, adapterId, scope) {
   } catch (err) {
     return { status: "BLOCKED", code: "INVALID_ROLE_CONFIG", error: `Malformed JSON: ${err.message}`, path: filePath };
   }
-  const validation = validateRoleDocument(parsed, adapterId, scope === "project");
+  const validation = validateRoleDocument(parsed, adapterId);
   if (!validation.ok) {
     return { status: "BLOCKED", code: validation.code, error: validation.error, path: filePath };
   }
@@ -80,6 +165,8 @@ export function resolveRoleConfig({
   explicitPath = null,
   projectRoot = null,
   userConfigDir = null,
+  configRoot = null,
+  requireProjectTrust = false,
   profile = null,
 }) {
   const suffix = profile ? `${adapter.id}.${profile}` : adapter.id;
@@ -94,7 +181,28 @@ export function resolveRoleConfig({
   if (projectRoot) {
     const projectPath = path.join(projectRoot, ".renacimiento", `roles.${suffix}.json`);
     if (fs.existsSync(projectPath)) {
-      return readWholeDoc(projectPath, adapter.id, "project");
+      const docRes = readWholeDoc(projectPath, adapter.id, "project");
+      if (docRes.status !== "OK") return docRes;
+      if (requireProjectTrust && configRoot) {
+        const trust = checkProjectTrust({
+          configRoot,
+          projectRoot,
+          filePath: projectPath,
+          fileKind: "role_config",
+          adapterId: adapter.id,
+          profile,
+        });
+        if (!trust.trusted) {
+          return {
+            status: "BLOCKED",
+            code: trust.code,
+            error: trust.reason,
+            path: projectPath,
+            reviewDigest: trust.reviewDigest,
+          };
+        }
+      }
+      return docRes;
     }
   }
 
@@ -109,31 +217,51 @@ export function resolveRoleConfig({
 }
 
 function scaleEffortOnce(effort, budget, ladder) {
-  if (!effort || !Array.isArray(ladder) || ladder.length === 0) return effort;
+  if (!effort || !Array.isArray(ladder) || ladder.length === 0) return { effort, valid: true };
   const idx = ladder.indexOf(effort);
-  if (idx === -1) return effort;
+  if (idx === -1) return { effort, valid: false };
   const shift = budget === "large" ? 0 : budget === "medium" ? 1 : 2;
   const targetIdx = Math.max(0, idx - shift);
-  return ladder[targetIdx];
+  return { effort: ladder[targetIdx], valid: true };
 }
 
-function applyBudgetToBinding(binding, budget, budgetFixed, advertisedCatalog) {
+function applyBudgetToBinding(binding, budget, budgetFixed, advertisedCatalog, warnings) {
   const cloned = structuredClone(binding);
-  if (budgetFixed || cloned.kind !== "explicit") return cloned;
+  if (cloned.kind !== "explicit") return { ok: true, binding: cloned };
   const peerInfo = advertisedCatalog?.[cloned.target?.peer];
-  if (cloned.options?.effort && peerInfo?.effortLadder) {
-    cloned.options.effort = scaleEffortOnce(cloned.options.effort, budget, peerInfo.effortLadder);
+  if (cloned.options?.effort) {
+    if (Array.isArray(peerInfo?.effortLadder) && peerInfo.effortLadder.length > 0) {
+      if (!peerInfo.effortLadder.includes(cloned.options.effort)) {
+        return {
+          ok: false,
+          code: "ROLE_OPTION_STALE",
+          error: `Unadvertised effort "${cloned.options.effort}" for peer "${cloned.target?.peer}" (allowed: ${peerInfo.effortLadder.join(", ")})`,
+        };
+      }
+      if (!budgetFixed) {
+        cloned.options.effort = scaleEffortOnce(cloned.options.effort, budget, peerInfo.effortLadder).effort;
+      }
+    } else if (!budgetFixed) {
+      warnings.push("BUDGET_NOT_SCALED");
+    }
   }
-  return cloned;
+  return { ok: true, binding: cloned };
 }
 
-export function planRoleBindings({ config, advertisedCatalog = {}, parentVendor = null }) {
+export function planRoleBindings({ config, advertisedCatalog = {}, parentVendor = null, requireCrossVendor = false }) {
+  const docCheck = validateRoleDocument(config, config.adapterId);
+  if (!docCheck.ok) {
+    return { status: "BLOCKED", code: docCheck.code, error: docCheck.error };
+  }
+
   const resolved = {};
   const warnings = [];
 
   for (const [roleName, entry] of Object.entries(config.roles ?? {})) {
     if (entry.cardinality === "scalar") {
-      const requested = applyBudgetToBinding(entry.binding, config.budget, Boolean(entry.budgetFixed), advertisedCatalog);
+      const scaled = applyBudgetToBinding(entry.binding, config.budget, Boolean(entry.budgetFixed), advertisedCatalog, warnings);
+      if (!scaled.ok) return { status: "BLOCKED", code: scaled.code, error: scaled.error };
+      const requested = scaled.binding;
       const vendor =
         requested.kind === "inherit_parent"
           ? parentVendor
@@ -145,27 +273,36 @@ export function planRoleBindings({ config, advertisedCatalog = {}, parentVendor 
         verifiedVendor: vendor,
       };
     } else if (entry.cardinality === "seat_list") {
-      const seats = (entry.seats ?? []).map((seat) => {
-        const requested = applyBudgetToBinding(seat, config.budget, false, advertisedCatalog);
+      const seats = [];
+      for (const seat of entry.seats ?? []) {
+        const scaled = applyBudgetToBinding(seat, config.budget, false, advertisedCatalog, warnings);
+        if (!scaled.ok) return { status: "BLOCKED", code: scaled.code, error: scaled.error };
+        const requested = scaled.binding;
         const vendor =
           requested.kind === "inherit_parent"
             ? parentVendor
             : advertisedCatalog?.[requested.target?.peer]?.vendor ?? null;
-        return { requested, effective: null, verifiedVendor: vendor };
-      });
+        seats.push({ requested, effective: null, verifiedVendor: vendor });
+      }
       resolved[roleName] = { cardinality: "seat_list", seats };
     } else if (entry.cardinality === "preference_pool") {
       let selected = null;
       let selectedVendor = null;
       for (const candidate of entry.pool ?? []) {
-        if (candidate.kind === "inherit_parent") continue; // never eligible for cross-vendor judge
+        if (candidate.kind === "inherit_parent") continue;
         const peerVendor = advertisedCatalog?.[candidate.target?.peer]?.vendor ?? null;
         if (!peerVendor) {
           warnings.push(`Role ${roleName}: candidate peer "${candidate.target?.peer}" has unverified vendor`);
           continue;
         }
+        if (requireCrossVendor && !parentVendor) {
+          warnings.push(`Role ${roleName}: cannot prove cross-vendor when parentVendor is unknown`);
+          continue;
+        }
         if (parentVendor && peerVendor === parentVendor) continue;
-        selected = applyBudgetToBinding(candidate, config.budget, false, advertisedCatalog);
+        const scaled = applyBudgetToBinding(candidate, config.budget, false, advertisedCatalog, warnings);
+        if (!scaled.ok) return { status: "BLOCKED", code: scaled.code, error: scaled.error };
+        selected = scaled.binding;
         selectedVendor = peerVendor;
         break;
       }
@@ -178,5 +315,5 @@ export function planRoleBindings({ config, advertisedCatalog = {}, parentVendor 
     }
   }
 
-  return { status: "OK", budget: config.budget, resolved, warnings };
+  return { status: "OK", budget: config.budget, resolved, warnings: [...new Set(warnings)] };
 }

@@ -31,9 +31,14 @@ export {
 } from "./artifacts.mjs";
 
 export {
+  validateRoleDocument,
   resolveRoleConfig,
   planRoleBindings,
 } from "./roles.mjs";
+
+export {
+  normalizeCatalog,
+} from "./catalog.mjs";
 
 export {
   TERMINAL_SEAT_STATES,
