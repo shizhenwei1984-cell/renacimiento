@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "loaders": [
+    {
+      "loaderId": "shared-agents",
+      "scope": "user",
+      "roots": ["~/.agents/skills"]
+    },
+    {
+      "loaderId": "shared-agents-project",
+      "scope": "project",
+      "roots": [".agents/skills"]
+    }
+  ]
+}

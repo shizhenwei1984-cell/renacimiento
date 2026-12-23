@@ -4,6 +4,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { runDispatchCommand } from "../cli/commands/dispatch.mjs";
+import {
+  runDoctorCommand,
+  runInstallCommand,
+  runPackCommand,
+  runUninstallCommand,
+  runVerifyCommand,
+} from "../cli/commands/distribution.mjs";
 import { runResolveAdeCommand } from "../cli/commands/resolve-ade.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -53,18 +60,28 @@ async function main() {
     res = runResolveAdeCommand({ repoRoot: REPO_ROOT, flags, stdinText });
   } else if (command === "dispatch") {
     res = await runDispatchCommand({ repoRoot: REPO_ROOT, subcommand, flags, stdinText });
+  } else if (command === "install") {
+    res = await runInstallCommand({ repoRoot: REPO_ROOT, flags });
+  } else if (command === "uninstall") {
+    res = runUninstallCommand({ flags });
+  } else if (command === "doctor") {
+    res = await runDoctorCommand({ repoRoot: REPO_ROOT, flags, stdinText });
+  } else if (command === "verify") {
+    res = runVerifyCommand({ repoRoot: REPO_ROOT });
+  } else if (command === "pack") {
+    res = runPackCommand({ repoRoot: REPO_ROOT, flags });
   } else {
     res = {
       status: "ERROR",
       cliExit: 2,
-      reason: `Unknown or unimplemented command "${command ?? ""}". Available: resolve-ade, dispatch`,
+      reason: `Unknown command "${command ?? ""}". Available: resolve-ade, install, uninstall, doctor, verify, pack, dispatch`,
     };
   }
 
   if (flags.json) {
     process.stdout.write(JSON.stringify(res, null, 2) + "\n");
   } else {
-    const summary = res.reason ?? `${res.status}${res.adapterId ? ` (${res.adapterId}/${res.route})` : ""}`;
+    const summary = res.reason ?? `${res.status ?? (res.ok ? "OK" : "FAIL")}${res.adapterId ? ` (${res.adapterId})` : ""}`;
     process.stdout.write(`${summary}\n`);
   }
   process.exit(res.cliExit ?? (res.ok ? 0 : 1));

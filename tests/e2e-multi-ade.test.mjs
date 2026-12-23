@@ -150,12 +150,12 @@ test("E2E-2: distribution installs pointer_stub (SE) and owned_tree (Octopus) si
     assert.equal(octInstall.status, "INSTALLED");
     assert.equal(octInstall.skillCount, 59, "58 core skills + 1 octopus setup skill");
 
-    // Verify bundled scripts & poteto-help docs preserved in owned_tree installation
-    const octStatechartScript = path.join(targetDir, "octopus-statechart", "scripts", "statechart");
-    assert.ok(fs.existsSync(octStatechartScript), "statechart script must exist in owned_tree");
+    // Verify bundled scripts & poteto-help docs preserved intact inside immutable bundle (D5 / B1 fix)
+    const octStatechartScript = path.join(octInstall.bundleRoot, "skills", "statechart", "scripts", "statechart");
+    assert.ok(fs.existsSync(octStatechartScript), "statechart script must exist in immutable bundle");
     const octPotetoHelp = fs.readFileSync(path.join(targetDir, "octopus-poteto-help", "SKILL.md"), "utf8");
     assert.ok(octPotetoHelp.includes("poteto-help"), "poteto-help SKILL.md present");
-    assert.ok(fs.existsSync(path.join(targetDir, ".renacimiento-bundle-docs", "octopus", "README.md")), "referenced README preserved");
+    assert.ok(fs.existsSync(path.join(octInstall.bundleRoot, "README.md")), "referenced README preserved in immutable bundle");
 
     // Doctor passes for both prefixes
     assert.equal(doctorInstallation({ targetDir, adapterId: "se", prefix: "se-" }).ok, true);
