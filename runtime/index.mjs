@@ -59,3 +59,63 @@ export {
   loadAdapter,
   discoverAdapters,
 } from "./discovery.mjs";
+
+export {
+  writeFileAtomic,
+  withFileLock,
+  addRef,
+  removeRef,
+  listRefs,
+  countRefs,
+  listRegisteredInstallPaths,
+} from "./refs.mjs";
+
+export {
+  resolveStateRoot,
+  resolveDataRoot,
+  resolveConfigRoot,
+  projectStorageKey,
+  RunLedgerStore,
+} from "./ledger-store.mjs";
+
+export {
+  computeSourceDigest,
+  prepareExternalSourceCopy,
+} from "./source.mjs";
+
+export {
+  computeReviewDigest,
+  previewTrust,
+  commitTrust,
+  checkProjectTrust,
+} from "./trust.mjs";
+
+export {
+  resolveActiveAde,
+  validateResumePin,
+} from "./ade-resolver.mjs";
+
+export {
+  computeEffectKey,
+  digestRequest,
+  HostOperationJournal,
+} from "./host-op.mjs";
+
+export {
+  HostCallPendingError,
+  UncertainLaunchError,
+  buildAllowedProcessEnv,
+  resolveSafeHostExecutable,
+  createJournaledHostPort,
+} from "./host-port.mjs";
+
+export {
+  parseWorkerReport,
+} from "./report.mjs";
+
+export {
+  verdictToCliExit,
+  startDispatchPhase,
+  inspectDispatchStatus,
+  resumeDispatchWithPinCheck,
+} from "./orchestrator.mjs";

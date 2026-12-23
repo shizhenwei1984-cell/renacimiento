@@ -1,0 +1,197 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
+const BASE_ENV_KEYS = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "COMSPEC"];
+
+export class HostCallPendingError extends Error {
+  constructor(relayEnvelope) {
+    super("HOST_CALL_PENDING");
+    this.code = "HOST_CALL_PENDING";
+    this.relay = relayEnvelope;
+  }
+}
+
+export class UncertainLaunchError extends Error {
+  constructor(callId, entry) {
+    super(`Uncertain unkeyed effect for callId=${callId}`);
+    this.code = "UNCERTAIN_LAUNCH";
+    this.callId = callId;
+    this.entry = entry;
+  }
+}
+
+function isInsideDir(parent, child) {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function buildAllowedProcessEnv(sourceEnv = process.env, hostProcessEnv = []) {
+  const out = {};
+  for (const key of [...BASE_ENV_KEYS, ...hostProcessEnv]) {
+    if (typeof sourceEnv[key] === "string") {
+      out[key] = sourceEnv[key];
+    }
+  }
+  return out;
+}
+
+export function resolveSafeHostExecutable(file, projectRoot, sourceEnv = process.env) {
+  let resolved = file;
+  if (!path.isAbsolute(file)) {
+    const pathDirs = (sourceEnv.PATH || "").split(path.delimiter).filter(Boolean);
+    for (const d of pathDirs) {
+      const cand = path.join(d, file);
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        resolved = cand;
+        break;
+      }
+    }
+  }
+  if (process.platform === "win32" && /\.cmd$/i.test(resolved)) {
+    const err = new Error(`Unsupported .cmd shim executable: ${resolved}`);
+    err.code = "HOST_CLI_SHIM_UNSUPPORTED";
+    throw err;
+  }
+  if (projectRoot && path.isAbsolute(resolved) && isInsideDir(projectRoot, resolved)) {
+    const err = new Error(`Refused host executable inside project root: ${resolved}`);
+    err.code = "HOST_EXECUTABLE_UNTRUSTED";
+    throw err;
+  }
+  return resolved;
+}
+
+/**
+ * Journaled HostPort enforcing:
+ * - intent persisted before I/O, returned persisted before handing back to driver
+ * - read/keyed/unkeyed replay safety (unkeyed issued -> UNCERTAIN_LAUNCH)
+ * - shell: false, explicit env allowlist, project-root binary refusal, earlyReceipt capture
+ */
+export function createJournaledHostPort({
+  journal,
+  projectRoot = null,
+  hostProcessEnv = [],
+  sourceEnv = process.env,
+  inProcessMcp = null, // optional fake/in-process MCP executor for deterministic tests
+}) {
+  return {
+    mcp: {
+      async listTools({ callId, server, effectKey = callId }) {
+        const doc = journal.load();
+        const existing = doc?.entries?.[callId];
+        if (existing?.state === "returned" && existing.probeGeneration === doc.probeGeneration) {
+          return existing.result;
+        }
+        const req = { kind: "mcp.listTools", callId, server, safety: "read", effectKey };
+        journal.recordIssued({ callId, effectKey, safety: "read", requestPayload: req });
+        if (inProcessMcp) {
+          const res = await inProcessMcp.listTools({ callId, server });
+          journal.recordReturned(callId, res);
+          return res;
+        }
+        throw new HostCallPendingError(journal.openRelayStep([req]));
+      },
+
+      async call({ callId, server, tool, args = {}, safety = "unkeyed", effectKey = callId }) {
+        const doc = journal.load();
+        const existing = doc?.entries?.[callId];
+        if (existing) {
+          if (existing.state === "returned") {
+            if (safety !== "read" || existing.probeGeneration === doc.probeGeneration) {
+              return existing.result;
+            }
+          } else if (existing.state === "issued" && safety === "unkeyed") {
+            throw new UncertainLaunchError(callId, existing);
+          }
+        }
+        const req = { kind: "mcp.call", callId, server, tool, args, safety, effectKey };
+        journal.recordIssued({ callId, effectKey, safety, requestPayload: req });
+        if (inProcessMcp) {
+          const res = await inProcessMcp.call({ callId, server, tool, args, safety });
+          journal.recordReturned(callId, res);
+          return res;
+        }
+        throw new HostCallPendingError(journal.openRelayStep([req]));
+      },
+    },
+
+    process: {
+      async run({
+        callId,
+        file,
+        args = [],
+        cwd = process.cwd(),
+        stdin = undefined,
+        timeoutMs = 30000,
+        safety = "unkeyed",
+        earlyReceipt = null,
+        effectKey = callId,
+      }) {
+        const doc = journal.load();
+        const existing = doc?.entries?.[callId];
+        if (existing) {
+          if (existing.state === "returned") {
+            if (safety !== "read" || existing.probeGeneration === doc.probeGeneration) {
+              return existing.result;
+            }
+          } else if (existing.state === "issued" && safety === "unkeyed") {
+            throw new UncertainLaunchError(callId, existing);
+          }
+        }
+
+        const safeFile = resolveSafeHostExecutable(file, projectRoot, sourceEnv);
+        const req = { kind: "process.run", callId, file: safeFile, args, cwd, safety, effectKey };
+        journal.recordIssued({ callId, effectKey, safety, requestPayload: req });
+
+        const childEnv = buildAllowedProcessEnv(sourceEnv, hostProcessEnv);
+        const result = await new Promise((resolve, reject) => {
+          const child = spawn(safeFile, args, {
+            cwd,
+            env: childEnv,
+            shell: false,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+
+          let stdout = "";
+          let stderr = "";
+          let earlyCaptured = false;
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+          }, timeoutMs);
+
+          child.stdout.on("data", (chunk) => {
+            if (stdout.length < MAX_CAPTURE_BYTES) stdout += chunk.toString("utf8");
+          });
+          child.stderr.on("data", (chunk) => {
+            const text = chunk.toString("utf8");
+            if (stderr.length < MAX_CAPTURE_BYTES) stderr += text;
+            if (!earlyCaptured && earlyReceipt instanceof RegExp) {
+              const m = stderr.match(earlyReceipt);
+              if (m) {
+                earlyCaptured = true;
+                journal.recordEarlyReceipt(callId, m[1] ?? m[0]);
+              }
+            }
+          });
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ exitCode: code ?? 1, stdout, stderr });
+          });
+
+          if (stdin !== undefined) {
+            child.stdin.write(stdin);
+          }
+          child.stdin.end();
+        });
+
+        journal.recordReturned(callId, result);
+        return result;
+      },
+    },
+  };
+}
