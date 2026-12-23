@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { digestRequest } from "./host-op.mjs";
 
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 const BASE_ENV_KEYS = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "COMSPEC"];
@@ -132,9 +133,16 @@ export function createJournaledHostPort({
       },
 
       async call({ callId, server, tool, args = {}, safety = "unkeyed", effectKey = callId }) {
+        const req = { kind: "mcp.call", callId, server, tool, args, safety, effectKey };
+        const reqSha = digestRequest(req);
         const doc = journal.load();
         const existing = doc?.entries?.[callId];
         if (existing) {
+          if (existing.requestSha256 && existing.requestSha256 !== reqSha) {
+            const err = new Error(`Journal diverged for callId=${callId}`);
+            err.code = "JOURNAL_DIVERGED";
+            throw err;
+          }
           if (existing.state === "returned") {
             if (safety !== "read" || existing.probeGeneration === doc.probeGeneration) {
               return existing.result;
@@ -143,7 +151,6 @@ export function createJournaledHostPort({
             throw new UncertainLaunchError(callId, existing);
           }
         }
-        const req = { kind: "mcp.call", callId, server, tool, args, safety, effectKey };
         journal.recordIssued({ callId, effectKey, safety, requestPayload: req });
         if (inProcessMcp) {
           const res = await inProcessMcp.call({ callId, server, tool, args, safety });

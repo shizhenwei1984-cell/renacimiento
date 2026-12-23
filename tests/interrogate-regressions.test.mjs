@@ -1586,6 +1586,79 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     const retryBare = cli(["dispatch", "answer", "--run", "r6-f3-bare", "--seat", "a", "--request", "q1", "--message", "yes"]);
     assert.equal(retryBare.status, 10, "bare legacy oct-reply-q1 must retire after recorded:false and issue fresh v2 call");
     assert.ok(retryBare.json.calls[0].callId.startsWith("oct-reply-v2-"));
+
+    // R8-final (Astra #1 reverse collision, #2 c862b5f oct-reply-<24hex> upgrade, #3 edited text on issued legacy, #4 competing legacy keys):
+    // #1: Reverse collision (A's bare legacy request ID equals v2-<hashB>) -> HostPort rejects digest mismatch with JOURNAL_DIVERGED (3), NEVER replays a-next!
+    const mR81 = createFakeOctopusMcp();
+    const phR81 = path.join(t, "phR81.json");
+    fs.writeFileSync(phR81, JSON.stringify({ runId: "r8-rev", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "b", target: "codex" }] }));
+    const r81 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phR81]), mR81);
+    const r81a = r81.json.ledger.seats.a;
+    const r81b = r81.json.ledger.seats.b;
+    const bHash = crypto.createHash("sha256").update(JSON.stringify(["b", r81b.activeDeliveryId, "q1", 1])).digest("hex").slice(0, 24);
+    relay(cli(["dispatch", "resume", "--run", "r8-rev"]), {
+      events: [
+        { payload: { task_id: r81a.taskId, delivery_id: r81a.activeDeliveryId, status: "needs_input", request_id: `v2-${bHash}`, question: "qa?" } },
+        { payload: { task_id: r81b.taskId, delivery_id: r81b.activeDeliveryId, status: "needs_input", request_id: "q1", question: "qb?" } },
+      ],
+    });
+    const j81 = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r8-rev" });
+    const collideCid = `oct-reply-v2-${bHash}`;
+    const legRevReq = { kind: "mcp.call", callId: collideCid, server: "octopus-collab", tool: "reply_thread", args: { thread_id: r81a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: collideCid };
+    j81.recordIssued({ callId: collideCid, effectKey: collideCid, safety: "unkeyed", requestPayload: legRevReq });
+    j81.recordReturned(collideCid, { ok: true, recorded: true, delivery_id: "a-next" });
+    const bRevRes = cli(["dispatch", "answer", "--run", "r8-rev", "--seat", "b", "--request", "q1", "--message", "yes"]);
+    assert.equal(bRevRes.status, 3, "reverse callId collision must fail closed JOURNAL_DIVERGED, NEVER replay seat a's a-next");
+    assert.equal(bRevRes.json.code, "JOURNAL_DIVERGED");
+
+    // #2: Upgrade from c862b5f (issued oct-reply-<24hex>) -> re-answer returns UNCERTAIN_LAUNCH (3) -> relay settles ANSWERED (0)
+    const mR82 = createFakeOctopusMcp();
+    const phR82 = path.join(t, "phR82.json");
+    fs.writeFileSync(phR82, JSON.stringify({ runId: "r8-c862", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const r82 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phR82]), mR82);
+    const r82a = r82.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r8-c862"]), {
+      events: [{ payload: { task_id: r82a.taskId, delivery_id: r82a.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    const j82 = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r8-c862" });
+    const v1Cid = `oct-reply-${crypto.createHash("sha256").update(JSON.stringify(["a", r82a.activeDeliveryId, "q1", 1])).digest("hex").slice(0, 24)}`;
+    const v1Req = { kind: "mcp.call", callId: v1Cid, server: "octopus-collab", tool: "reply_thread", args: { thread_id: r82a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: v1Cid };
+    j82.recordIssued({ callId: v1Cid, effectKey: v1Cid, safety: "unkeyed", requestPayload: v1Req });
+    const v1Rel = j82.openRelayStep([v1Req]);
+    assert.equal(cli(["dispatch", "answer", "--run", "r8-c862", "--seat", "a", "--request", "q1", "--message", "yes"]).status, 3);
+    // #3: Retrying with edited message "no" ALSO stays UNCERTAIN_LAUNCH (3) and does NOT invalidate first relay!
+    assert.equal(cli(["dispatch", "answer", "--run", "r8-c862", "--seat", "a", "--request", "q1", "--message", "no"]).status, 3);
+    const v1Ok = cli(
+      ["dispatch", "answer", "--seat", "a", "--request", "q1", "--message", "yes", "--op", v1Rel.opId, "--results", "-"],
+      JSON.stringify({ opId: v1Rel.opId, stepId: v1Rel.stepId, requestDigest: v1Rel.requestDigest, results: { [v1Cid]: { ok: true, recorded: true, delivery_id: "v1-next" } } })
+    );
+    assert.equal(v1Ok.status, 0);
+    assert.equal(v1Ok.json.ledger.seats.a.activeDeliveryId, "v1-next");
+
+    // #4: Competing legacy keys (a:dlv:q1=1 AND a:q1=2 with oct-reply-q1-2 issued) -> UNCERTAIN_LAUNCH (3) then ANSWERED (0)!
+    const mR84 = createFakeOctopusMcp();
+    const phR84 = path.join(t, "phR84.json");
+    fs.writeFileSync(phR84, JSON.stringify({ runId: "r8-comp", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const r84 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phR84]), mR84);
+    const r84a = r84.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r8-comp"]), {
+      events: [{ payload: { task_id: r84a.taskId, delivery_id: r84a.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    const st84 = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r8-comp" });
+    const l84 = st84.load();
+    l84.answerAttempts = { [`a:${r84a.activeDeliveryId}:q1`]: 1, ["a:q1"]: 2 };
+    st84.saveAtomic(l84);
+    const j84 = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r8-comp" });
+    const q12Req = { kind: "mcp.call", callId: "oct-reply-q1-2", server: "octopus-collab", tool: "reply_thread", args: { thread_id: r84a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: "oct-reply-q1-2" };
+    j84.recordIssued({ callId: "oct-reply-q1-2", effectKey: "oct-reply-q1-2", safety: "unkeyed", requestPayload: q12Req });
+    const q12Rel = j84.openRelayStep([q12Req]);
+    assert.equal(cli(["dispatch", "answer", "--run", "r8-comp", "--seat", "a", "--request", "q1", "--message", "yes"]).status, 3);
+    const q12Ok = cli(
+      ["dispatch", "answer", "--seat", "a", "--request", "q1", "--message", "yes", "--op", q12Rel.opId, "--results", "-"],
+      JSON.stringify({ opId: q12Rel.opId, stepId: q12Rel.stepId, requestDigest: q12Rel.requestDigest, results: { "oct-reply-q1-2": { ok: true, recorded: true, delivery_id: "q12-next" } } })
+    );
+    assert.equal(q12Ok.status, 0);
+    assert.equal(q12Ok.json.ledger.seats.a.activeDeliveryId, "q12-next");
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

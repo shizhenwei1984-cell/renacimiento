@@ -437,7 +437,7 @@ async function advancePhaseExecution({
         ? ledger.activeWindowSeatIds
         : selectNextLaunchWindow(ledger, maxWindow);
 
-    let lastEffectKey = ledger.activeWindowEffectKey ?? `${ledger.runId}-w0`;
+    let lastEffectKey = ledger.lastGroupEffectKey ?? ledger.activeWindowEffectKey ?? `${ledger.runId}-w0`;
     let windowAdmittedCount = 0;
     if (!ledger.groupLaunched) {
       const launched = await launchSeatWindow({
@@ -458,6 +458,7 @@ async function advancePhaseExecution({
       ledger = launched.ledger;
       lastEffectKey = launched.effectKey;
       windowAdmittedCount = launched.admittedInWindow;
+      ledger.lastGroupEffectKey = lastEffectKey;
       ledger.lastBatchExpectedCount = windowAdmittedCount;
       ledger.groupLaunched = true;
       ledgerStore.saveAtomic(ledger);
@@ -1224,27 +1225,40 @@ export async function answerDispatchRequest({
   const answerAttemptKey = JSON.stringify([seatId, seat.activeDeliveryId ?? null, nativeRequestId]);
   ledger.answerAttempts = ledger.answerAttempts ?? {};
   ledger.lastAnswerRefused = ledger.lastAnswerRefused ?? {};
-  // Migrate pre-upgrade attempt state from legacy key formats so in-flight attempt #2+ survives upgrade cleanly (F3 #2)
-  if (ledger.answerAttempts[answerAttemptKey] === undefined) {
-    const legacyAttemptKeys = [
-      `${seatId}:${seat.activeDeliveryId ?? "d0"}:${nativeRequestId}`,
-      `${seatId}:${nativeRequestId}`,
-    ];
-    for (const lk of legacyAttemptKeys) {
-      if (typeof ledger.answerAttempts[lk] === "number") {
-        ledger.answerAttempts[answerAttemptKey] = ledger.answerAttempts[lk];
-        if (ledger.lastAnswerRefused[lk] !== undefined) {
-          ledger.lastAnswerRefused[answerAttemptKey] = ledger.lastAnswerRefused[lk];
-        }
-        store.saveAtomic(ledger);
-        break;
-      }
-    }
-  }
+
+  let relayedCallId = null;
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
+    if (Array.isArray(ing.consumedCallIds) && ing.consumedCallIds.length === 1) {
+      relayedCallId = ing.consumedCallIds[0];
+    }
   } else {
+    // Check for ANY unresolved in-flight legacy reply_thread entry for this request/seat BEFORE mutating attempt counters or opening a new relay step (F3 #2/#3/#4)
+    const preDoc = journal.load();
+    if (preDoc?.entries) {
+      const priorV1Hash = (att) =>
+        `oct-reply-${crypto
+          .createHash("sha256")
+          .update(JSON.stringify([seatId ?? null, seat.activeDeliveryId ?? null, nativeRequestId ?? null, att]))
+          .digest("hex")
+          .slice(0, 24)}`;
+      const issuedLegacy = Object.entries(preDoc.entries).find(([cid, ent]) => {
+        if (!ent || ent.state !== "issued" || ent.safety !== "unkeyed") return false;
+        if (cid.startsWith("oct-reply-v2-")) return false;
+        if (cid === `oct-reply-${nativeRequestId}`) return true;
+        if (cid.startsWith(`oct-reply-${nativeRequestId}-`)) return true;
+        if (cid.startsWith(`oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-`)) return true;
+        for (let a = 1; a <= 10; a += 1) {
+          if (cid === priorV1Hash(a)) return true;
+        }
+        return false;
+      });
+      if (issuedLegacy) {
+        return { status: "BLOCKED", code: "UNCERTAIN_LAUNCH", cliExit: 3, runId, callId: issuedLegacy[0] };
+      }
+    }
+
     // ONLY advance answerAttempt after an EXPLICIT confirmed recorded:false refusal; preserve in-flight & ambiguous unkeyed guard!
     const curAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
     if (ledger.lastAnswerRefused[answerAttemptKey] === curAttempt) {
@@ -1257,14 +1271,21 @@ export async function answerDispatchRequest({
   }
   const answerAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
 
-  // Detect any pre-upgrade legacy reply_thread journal entry via POSITIVE cryptographic requestSha256 match (F3 #1/#2/#3)
-  let legacyCallId = null;
+  // Determine legacyCallId:
+  // 1) On relay continuation, use the exact consumed callId (HostPort verifies requestSha256 === digestRequest!).
+  // 2) On fresh call, positively match returned pre-upgrade entries via requestSha256 only (retiring bare oct-reply-<req> after attempt 1).
+  let legacyCallId = relayedCallId;
   const jDoc = journal.load();
-  if (jDoc?.entries && seat.threadId) {
+  if (!legacyCallId && jDoc?.entries && seat.threadId) {
+    const priorV1Cid = `oct-reply-${crypto
+      .createHash("sha256")
+      .update(JSON.stringify([seatId ?? null, seat.activeDeliveryId ?? null, nativeRequestId ?? null, answerAttempt]))
+      .digest("hex")
+      .slice(0, 24)}`;
     const legacyCandidates = [
+      priorV1Cid,
       `oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-${answerAttempt}`,
       `oct-reply-${nativeRequestId}-${answerAttempt}`,
-      // Retire attempt-independent bare `oct-reply-${nativeRequestId}` after attempt 1 is refused (F3 #3)
       ...(answerAttempt === 1 ? [`oct-reply-${nativeRequestId}`] : []),
     ];
     for (const cid of legacyCandidates) {

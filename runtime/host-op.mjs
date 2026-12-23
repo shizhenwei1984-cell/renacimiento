@@ -296,7 +296,7 @@ export class HostOperationJournal {
         }
         doc.pendingStep.consumed = true;
         writeFileAtomic(this.journalPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
-        return { ok: true, code: null, cliExit: 0, consumedCount: Object.keys(results).length };
+        return { ok: true, code: null, cliExit: 0, consumedCount: Object.keys(results).length, consumedCallIds: Object.keys(results) };
       },
       { code: "RUN_LOCKED" }
     );
