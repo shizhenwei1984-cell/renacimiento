@@ -1,30 +1,54 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const TERMINAL_SEAT_STATES = new Set([
-  "settled_pass",
-  "settled_issues",
-  "settled_blocked",
-  "settled_gap",
-  "failed",
-  "cancelled",
-  "dropped",
-]);
+export const TERMINAL_SEAT_STATES = Object.freeze(
+  new Set([
+    "settled_pass",
+    "settled_issues",
+    "settled_blocked",
+    "settled_gap",
+    "failed",
+    "cancelled",
+    "dropped",
+  ])
+);
+
+const VALID_JOIN_POLICIES = new Set(["all", "any", "milestone"]);
 
 export function createInitialPhaseLedger({
   runId,
   phaseId,
   operationId,
   joinPolicy = "all",
+  milestoneCount = null,
+  milestoneRatio = null,
+  maxConcurrent = null,
+  auditRequired = false,
+  pinnedDomain = null,
   sourceIdentity = null,
   requireEvidenceFields = [],
   seats = [],
 }) {
+  if (!VALID_JOIN_POLICIES.has(joinPolicy)) {
+    throw new Error(`Invalid joinPolicy "${joinPolicy}"`);
+  }
+  if (!Array.isArray(seats)) {
+    throw new Error("seats must be an array");
+  }
+
   const seatMap = {};
+  const seen = new Set();
   for (const s of seats) {
+    if (!s || typeof s.seatId !== "string" || s.seatId.trim() === "") {
+      throw new Error("Each seat requires a non-empty seatId");
+    }
+    if (seen.has(s.seatId)) {
+      throw new Error(`Duplicate seatId "${s.seatId}"`);
+    }
+    seen.add(s.seatId);
     seatMap[s.seatId] = {
       seatId: s.seatId,
-      status: "planned",
+      status: maxConcurrent && seen.size > maxConcurrent ? "queued" : "planned",
       attemptId: 1,
       taskId: null,
       sessionId: null,
@@ -38,12 +62,28 @@ export function createInitialPhaseLedger({
       reason: null,
     };
   }
+
+  if (joinPolicy === "milestone") {
+    const validCount =
+      Number.isInteger(milestoneCount) && milestoneCount >= 1 && milestoneCount <= Math.max(1, seats.length);
+    const validRatio = typeof milestoneRatio === "number" && milestoneRatio > 0 && milestoneRatio <= 1;
+    if (!validCount && !validRatio) {
+      throw new Error("milestone joinPolicy requires valid milestoneCount or milestoneRatio");
+    }
+  }
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     runId,
     phaseId,
     operationId,
     joinPolicy,
+    milestoneCount,
+    milestoneRatio,
+    maxConcurrent,
+    auditRequired: Boolean(auditRequired),
+    auditResult: null,
+    pinnedDomain,
     sourceIdentity,
     requireEvidenceFields: [...requireEvidenceFields],
     phaseStatus: "open",
@@ -54,28 +94,108 @@ export function createInitialPhaseLedger({
     consumedEventIds: [],
     consumedReportKeys: [],
     consumedWakeIds: [],
+    lateObservations: [],
     seats: seatMap,
   };
 }
 
-function computeOverallVerdict(seats) {
-  const list = Object.values(seats);
-  if (list.length === 0) return "BLOCKED";
-  if (list.some((s) => s.verdict === "BLOCKED" || s.status === "settled_blocked")) return "BLOCKED";
-  if (list.some((s) => s.verdict === "ISSUES" || s.status === "settled_issues")) return "ISSUES";
-  if (list.some((s) => s.verdict === "GAP" || s.status === "settled_gap" || s.status === "failed" || s.status === "dropped")) {
-    return "INCOMPLETE";
+function isJoinThresholdMet(state) {
+  const list = Object.values(state.seats);
+  if (list.length === 0) return false;
+  const reportedCount = list.filter((s) =>
+    s.status === "settled_pass" || s.status === "settled_issues"
+  ).length;
+  if (state.joinPolicy === "any") return reportedCount >= 1;
+  if (state.joinPolicy === "milestone") {
+    const target = state.milestoneCount ?? Math.ceil(list.length * state.milestoneRatio);
+    return reportedCount >= target;
   }
-  if (list.every((s) => s.status === "settled_pass" && s.verdict === "PASS")) return "PASS";
-  return null;
+  return list.every((s) => TERMINAL_SEAT_STATES.has(s.status));
 }
 
-function maybeSettlePhase(state) {
+function computeOverallVerdict(state) {
   const list = Object.values(state.seats);
-  if (list.length > 0 && list.every((s) => TERMINAL_SEAT_STATES.has(s.status))) {
-    state.phaseStatus = "settled";
-    state.overallVerdict = computeOverallVerdict(state.seats);
+  if (list.length === 0) return "BLOCKED";
+  if (state.auditRequired && state.auditResult && state.auditResult.clean !== true) {
+    return "BLOCKED";
   }
+  if (list.some((s) => s.verdict === "BLOCKED" || s.status === "settled_blocked")) return "BLOCKED";
+  if (list.some((s) => s.verdict === "ISSUES" || s.status === "settled_issues")) return "ISSUES";
+  if (list.every((s) => s.status === "cancelled")) return "CANCELLED";
+  if (list.some((s) => s.verdict === "GAP" || s.status === "settled_gap" || s.status === "dropped")) {
+    return "INCOMPLETE";
+  }
+  if (list.some((s) => s.status === "failed")) {
+    return list.every((s) => s.status === "failed") ? "FAILED" : "INCOMPLETE";
+  }
+  if (state.joinPolicy === "any" || state.joinPolicy === "milestone") {
+    if (isJoinThresholdMet(state) && list.every((s) => s.status === "settled_pass" || s.status === "cancelled")) {
+      return "PASS";
+    }
+  }
+  if (list.every((s) => s.status === "settled_pass" && s.verdict === "PASS")) return "PASS";
+  return "INCOMPLETE";
+}
+
+function finalizeOrDrainPhase(state, effects) {
+  const list = Object.values(state.seats);
+  if (list.length === 0) return;
+
+  const allTerminal = list.every((s) => TERMINAL_SEAT_STATES.has(s.status));
+
+  if (!allTerminal && (state.joinPolicy === "any" || state.joinPolicy === "milestone") && isJoinThresholdMet(state)) {
+    if (state.phaseStatus !== "draining") {
+      state.phaseStatus = "draining";
+      for (const s of list) {
+        if (s.status === "queued" || s.status === "planned") {
+          s.status = "cancelled";
+          s.verdict = "CANCELLED";
+          s.reason = "early_join_threshold_met";
+        } else if (!TERMINAL_SEAT_STATES.has(s.status)) {
+          effects.push({
+            type: "CANCEL_SEAT",
+            seatId: s.seatId,
+            taskId: s.taskId,
+            reason: "early_join_threshold_met",
+          });
+        }
+      }
+    }
+    // Recheck if cancellation of queued/planned seats made all terminal immediately
+    if (!Object.values(state.seats).every((s) => TERMINAL_SEAT_STATES.has(s.status))) {
+      return;
+    }
+  } else if (!allTerminal) {
+    return;
+  }
+
+  // All seats are now quiescent/terminal
+  if (state.auditRequired && !state.auditResult) {
+    if (state.phaseStatus !== "awaiting_audit") {
+      state.phaseStatus = "awaiting_audit";
+      effects.push({ type: "RUN_AUDIT_GUARD", runId: state.runId, phaseId: state.phaseId });
+    }
+    return;
+  }
+
+  state.phaseStatus = "settled";
+  state.overallVerdict = computeOverallVerdict(state);
+}
+
+function recordLateObservation(state, event, reason) {
+  state.lateObservations.push({
+    type: event.type,
+    seatId: event.seatId ?? null,
+    taskId: event.taskId ?? null,
+    reason,
+  });
+}
+
+function validateActorAndAttempt(seat, event) {
+  if (event.attemptId !== undefined && event.attemptId !== seat.attemptId) return false;
+  if (seat.taskId && event.taskId && event.taskId !== seat.taskId) return false;
+  if (seat.threadId && event.threadId && event.threadId !== seat.threadId) return false;
+  return true;
 }
 
 export function reducePhase(prevState, event) {
@@ -88,6 +208,9 @@ export function reducePhase(prevState, event) {
 
   switch (event.type) {
     case "GROUP_LAUNCH_INTENT": {
+      if (state.phaseStatus === "draining" || state.phaseStatus === "settled" || state.phaseStatus === "awaiting_audit") {
+        return { nextState: prevState, effects: [] };
+      }
       if (state.pendingEffects[event.effectKey]) {
         return { nextState: prevState, effects: [] };
       }
@@ -98,7 +221,7 @@ export function reducePhase(prevState, event) {
         status: "in_flight",
       };
       for (const seatId of event.seatIds) {
-        if (state.seats[seatId] && state.seats[seatId].status === "planned") {
+        if (state.seats[seatId] && (state.seats[seatId].status === "planned" || state.seats[seatId].status === "queued")) {
           state.seats[seatId].status = "launching";
         }
       }
@@ -114,6 +237,27 @@ export function reducePhase(prevState, event) {
     case "SEAT_ADMITTED": {
       const seat = state.seats[event.seatId];
       if (!seat) break;
+      // Terminal states are strictly absorbing (B8)
+      if (TERMINAL_SEAT_STATES.has(seat.status) || state.phaseStatus === "settled") {
+        recordLateObservation(state, event, "late_admission_on_terminal_seat");
+        effects.push({
+          type: "CANCEL_ORPHAN_SEAT",
+          seatId: seat.seatId,
+          taskId: event.taskId ?? null,
+          sessionId: event.sessionId ?? null,
+        });
+        break;
+      }
+      if (state.phaseStatus === "draining") {
+        seat.taskId = event.taskId ?? seat.taskId;
+        effects.push({
+          type: "CANCEL_SEAT",
+          seatId: seat.seatId,
+          taskId: event.taskId ?? null,
+          reason: "admitted_during_drain",
+        });
+        break;
+      }
       seat.status = "running";
       seat.attemptId = event.attemptId ?? seat.attemptId;
       seat.taskId = event.taskId;
@@ -123,7 +267,14 @@ export function reducePhase(prevState, event) {
       seat.effectiveAuthority = event.effectiveAuthority ?? null;
       seat.effectivePlacement = event.effectivePlacement ?? null;
       if (event.effectKey && state.pendingEffects[event.effectKey]) {
-        state.pendingEffects[event.effectKey].status = "acknowledged";
+        const eff = state.pendingEffects[event.effectKey];
+        eff.acknowledgedSeats = eff.acknowledgedSeats ?? [];
+        if (!eff.acknowledgedSeats.includes(seat.seatId)) {
+          eff.acknowledgedSeats.push(seat.seatId);
+        }
+        if (eff.seatIds.every((id) => eff.acknowledgedSeats.includes(id))) {
+          eff.status = "acknowledged";
+        }
       }
       break;
     }
@@ -131,43 +282,68 @@ export function reducePhase(prevState, event) {
     case "SEAT_ADMISSION_FAILED": {
       const seat = state.seats[event.seatId];
       if (!seat) break;
+      if (TERMINAL_SEAT_STATES.has(seat.status)) {
+        recordLateObservation(state, event, "admission_failed_on_terminal_seat");
+        break;
+      }
       // Preserve denominator: never delete the seat
       seat.status = "settled_blocked";
       seat.verdict = "BLOCKED";
       seat.reason = event.reason ?? "admission_failed";
-      maybeSettlePhase(state);
+      finalizeOrDrainPhase(state, effects);
       break;
     }
 
     case "UNCERTAIN_LAUNCH_RECONCILED": {
       const eff = state.pendingEffects[event.effectKey];
       if (!eff) break;
-      if (event.correlationProof === "durable_completed_and_inflight_none") {
+      const proof = event.proof ?? event.correlationProof;
+      if (proof === "proven_absent" || proof === "durable_completed_and_inflight_none") {
         eff.status = "proven_not_launched";
+        for (const seatId of eff.seatIds) {
+          const seat = state.seats[seatId];
+          if (seat && seat.status === "launching") {
+            seat.status = "planned";
+          }
+        }
+      } else if (proof === "found" && event.admission) {
+        eff.status = "reconciled_found";
+        const seat = state.seats[event.admission.seatId];
+        if (seat && !TERMINAL_SEAT_STATES.has(seat.status)) {
+          seat.status = "running";
+          seat.taskId = event.admission.taskId;
+          seat.sessionId = event.admission.sessionId ?? null;
+          seat.threadId = event.admission.threadId ?? null;
+          seat.activeDeliveryId = event.admission.deliveryId ?? null;
+        }
       } else {
-        // Without durable completed+in-flight proof, NEVER blindly replay!
+        // Without durable proof, NEVER blindly replay!
         eff.status = "uncertain_blocked";
         for (const seatId of eff.seatIds) {
           const seat = state.seats[seatId];
           if (seat && !TERMINAL_SEAT_STATES.has(seat.status)) {
             seat.status = "settled_blocked";
             seat.verdict = "BLOCKED";
-            seat.reason = `Uncertain launch cannot be safely replayed (${event.correlationProof})`;
+            seat.reason = `Uncertain launch cannot be safely replayed (${proof})`;
           }
         }
-        maybeSettlePhase(state);
+        finalizeOrDrainPhase(state, effects);
       }
       break;
     }
 
     case "SEAT_SELF_CHECK_FAILED": {
       const seat = state.seats[event.seatId];
-      if (!seat || seat.attemptId !== event.attemptId) break;
+      if (!seat || TERMINAL_SEAT_STATES.has(seat.status)) {
+        if (seat) recordLateObservation(state, event, "self_check_on_terminal_seat");
+        break;
+      }
+      if (!validateActorAndAttempt(seat, event)) break;
       if (seat.activeDeliveryId && event.deliveryId && seat.activeDeliveryId !== event.deliveryId) break;
       seat.status = "settled_blocked";
       seat.verdict = "BLOCKED";
       seat.reason = event.reason ?? "placement_self_check_failed";
-      maybeSettlePhase(state);
+      finalizeOrDrainPhase(state, effects);
       break;
     }
 
@@ -175,12 +351,17 @@ export function reducePhase(prevState, event) {
       const seat = state.seats[event.seatId];
       const req = event.request;
       if (!seat || !req) break;
+      if (TERMINAL_SEAT_STATES.has(seat.status)) {
+        recordLateObservation(state, event, "host_request_on_terminal_seat");
+        break;
+      }
+      if (!validateActorAndAttempt(seat, event)) break;
       // Correlate ownerRunId and ownerSeatId strictly before accepting wait
       if (req.ownerRunId !== state.runId || req.ownerSeatId !== seat.seatId || !req.nativeRequestId) {
         seat.status = "settled_blocked";
         seat.verdict = "BLOCKED";
         seat.reason = `Correlated host request mismatch (expected run=${state.runId}/seat=${seat.seatId}, got run=${req.ownerRunId}/seat=${req.ownerSeatId})`;
-        maybeSettlePhase(state);
+        finalizeOrDrainPhase(state, effects);
         break;
       }
       seat.status = "awaiting_input";
@@ -191,11 +372,18 @@ export function reducePhase(prevState, event) {
     case "HOST_REQUEST_ANSWERED": {
       const seat = state.seats[event.seatId];
       if (!seat || seat.status !== "awaiting_input" || !seat.pendingRequest) break;
-      if (
-        seat.pendingRequest.ownerRunId !== event.ownerRunId ||
-        seat.pendingRequest.nativeRequestId !== event.nativeRequestId
-      ) {
+      const req = seat.pendingRequest;
+      if (req.ownerRunId !== event.ownerRunId || req.nativeRequestId !== event.nativeRequestId) {
         break;
+      }
+      const responder = event.responder ?? "coordinator";
+      // Enforce human_only & action authorization (B9)
+      if (req.permittedResponder === "human_only" && responder !== "human") {
+        const allowed = Array.isArray(req.allowedCoordinatorActions) ? req.allowedCoordinatorActions : [];
+        if (!event.action || !allowed.includes(event.action)) {
+          recordLateObservation(state, event, `forbidden_${responder}_action_on_human_only_request`);
+          break;
+        }
       }
       seat.pendingRequest = null;
       seat.status = "running";
@@ -206,11 +394,88 @@ export function reducePhase(prevState, event) {
       break;
     }
 
+    case "HOST_REQUEST_CLOSED": {
+      const seat = state.seats[event.seatId];
+      if (!seat || seat.status !== "awaiting_input" || !seat.pendingRequest) break;
+      if (
+        seat.pendingRequest.ownerRunId !== event.ownerRunId ||
+        seat.pendingRequest.nativeRequestId !== event.nativeRequestId
+      ) {
+        break;
+      }
+      seat.pendingRequest = null;
+      seat.status = "running";
+      if (event.newDeliveryId) {
+        seat.activeDeliveryId = event.newDeliveryId;
+      }
+      break;
+    }
+
+    case "SEAT_OBSERVED": {
+      const seat = state.seats[event.seatId];
+      if (!seat) break;
+      if (TERMINAL_SEAT_STATES.has(seat.status)) {
+        recordLateObservation(state, event, "observation_on_terminal_seat");
+        break;
+      }
+      if (!validateActorAndAttempt(seat, event)) break;
+      if (event.nativeStatus === "cancelled") {
+        seat.status = "cancelled";
+        seat.verdict = "CANCELLED";
+        seat.pendingRequest = null;
+        seat.reason = event.reason ?? "cancelled";
+        finalizeOrDrainPhase(state, effects);
+      } else if (event.nativeStatus === "failed") {
+        seat.status = "failed";
+        seat.verdict = "FAILED";
+        seat.pendingRequest = null;
+        seat.reason = event.reason ?? "native_failed";
+        finalizeOrDrainPhase(state, effects);
+      } else if (event.nativeStatus === "dropped") {
+        seat.status = "dropped";
+        seat.verdict = "DROPPED";
+        seat.pendingRequest = null;
+        seat.reason = event.reason ?? "native_dropped";
+        finalizeOrDrainPhase(state, effects);
+      } else if (event.pendingRequest) {
+        return reducePhase(prevState, {
+          type: "HOST_REQUEST_OPENED",
+          eventId: event.eventId,
+          seatId: event.seatId,
+          attemptId: event.attemptId,
+          taskId: event.taskId,
+          request: event.pendingRequest,
+        });
+      } else if (event.report) {
+        return reducePhase(prevState, {
+          type: "SEAT_REPORT",
+          eventId: event.eventId,
+          seatId: event.seatId,
+          attemptId: event.attemptId ?? seat.attemptId,
+          taskId: event.taskId ?? seat.taskId,
+          deliveryId: event.deliveryId ?? seat.activeDeliveryId,
+          ...event.report,
+        });
+      }
+      break;
+    }
+
     case "SEAT_REPORT": {
       const seat = state.seats[event.seatId];
-      if (!seat || TERMINAL_SEAT_STATES.has(seat.status)) break;
-      if (event.attemptId !== seat.attemptId) break;
-      if (seat.activeDeliveryId && event.deliveryId !== seat.activeDeliveryId) break;
+      if (!seat) break;
+      if (TERMINAL_SEAT_STATES.has(seat.status)) {
+        recordLateObservation(state, event, "report_on_terminal_seat");
+        break;
+      }
+      // Strict unified validation: attemptId, native actor/taskId, and current deliveryId
+      if (!validateActorAndAttempt(seat, event)) {
+        recordLateObservation(state, event, "actor_or_attempt_mismatch");
+        break;
+      }
+      if (seat.activeDeliveryId && event.deliveryId !== seat.activeDeliveryId) {
+        recordLateObservation(state, event, "stale_delivery_id");
+        break;
+      }
 
       // Scoped dedup: NEVER bare reportKey! Scope to (nativeActor/taskId, channel, reportKey)
       const scopedKey = `${event.taskId ?? seat.taskId}:${event.channel ?? "default"}:${event.reportKey}`;
@@ -227,6 +492,7 @@ export function reducePhase(prevState, event) {
         if (seat.attemptId < 2) {
           seat.attemptId += 1;
           seat.status = "launching";
+          seat.taskId = null;
           seat.activeDeliveryId = null;
           effects.push({
             type: "RESPAWN_SEAT",
@@ -239,7 +505,7 @@ export function reducePhase(prevState, event) {
         seat.status = "settled_gap";
         seat.verdict = "GAP";
         seat.reason = `Missing required evidence after retry: ${missingEvidence.join(", ")}`;
-        maybeSettlePhase(state);
+        finalizeOrDrainPhase(state, effects);
         break;
       }
 
@@ -257,9 +523,19 @@ export function reducePhase(prevState, event) {
         seat.status = "failed";
         seat.verdict = "FAILED";
       }
+      seat.pendingRequest = null;
       seat.evidence = event.evidence ?? null;
       seat.reason = event.reason ?? null;
-      maybeSettlePhase(state);
+      finalizeOrDrainPhase(state, effects);
+      break;
+    }
+
+    case "AUDIT_GUARD_RESULT": {
+      state.auditResult = {
+        clean: event.clean === true,
+        violations: Array.isArray(event.violations) ? [...event.violations] : [],
+      };
+      finalizeOrDrainPhase(state, effects);
       break;
     }
 
@@ -271,7 +547,6 @@ export function reducePhase(prevState, event) {
         deliveryRef: event.deliveryRef ?? null,
       };
       if (event.wakeStatus === "failed" || event.wakeStatus === "ambiguous") {
-        // Never reseal; trigger bounded exact-ID reconciliation
         const acceptedTaskIds = Object.values(state.seats)
           .map((s) => s.taskId)
           .filter(Boolean);
@@ -305,6 +580,19 @@ export function reducePhase(prevState, event) {
   return { nextState: state, effects };
 }
 
+export function selectNextLaunchWindow(state, maxGroupSize = 8) {
+  if (state.phaseStatus !== "open") return [];
+  const all = Object.values(state.seats);
+  const activeCount = all.filter((s) => s.status === "launching" || s.status === "running" || s.status === "awaiting_input").length;
+  const freeSlots = state.maxConcurrent ? Math.max(0, state.maxConcurrent - activeCount) : maxGroupSize;
+  const limit = Math.min(maxGroupSize, freeSlots);
+  if (limit <= 0) return [];
+  return all
+    .filter((s) => s.status === "planned" || s.status === "queued")
+    .slice(0, limit)
+    .map((s) => s.seatId);
+}
+
 export class FileLedgerStore {
   constructor(filePath) {
     this.filePath = filePath;
@@ -314,7 +602,13 @@ export class FileLedgerStore {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
     const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2) + "\n", "utf8");
+    const fd = fs.openSync(tmp, "w");
+    try {
+      fs.writeSync(fd, JSON.stringify(ledger, null, 2) + "\n", null, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, this.filePath);
   }
 

@@ -6,15 +6,29 @@ export {
 } from "./codes.mjs";
 
 export {
+  createInstallContext,
   createEntryContext,
   resolveSkillTarget,
   resolveTransitiveSkillGraph,
 } from "./context.mjs";
 
 export {
+  measureDurableStore,
+  measureReadOnlyAuditGuard,
+  measureCrossVendor,
+  composeEvidence,
+} from "./evidence.mjs";
+
+export {
   loadOperationsContract,
   evaluateOperationGate,
+  verifySourceReceipt,
+  verifyAdmission,
 } from "./gate.mjs";
+
+export {
+  validateArtifactAdmission,
+} from "./artifacts.mjs";
 
 export {
   resolveRoleConfig,
@@ -22,13 +36,16 @@ export {
 } from "./roles.mjs";
 
 export {
+  TERMINAL_SEAT_STATES,
   createInitialPhaseLedger,
   reducePhase,
+  selectNextLaunchWindow,
   FileLedgerStore,
 } from "./dispatch-reducer.mjs";
 
 export {
   BLINDED_EVAL_BANNED_WORDS,
+  createWorkerContext,
   buildCoordinatorBrief,
   buildWorkerBrief,
   buildBlindedCandidateBrief,

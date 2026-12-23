@@ -160,6 +160,7 @@ test("S3: materialized snapshot with isolation_enforced=false blocks confinement
     snapshotMaterialized: false,
     readOnlyPreventive: false,
     readOnlyAuditGuard: true,
+    sessionOwnershipProven: true,
     canSuppressBlindedMetadata: false,
     rawFileOpenTranscript: false,
     scopedTranscriptSummary: false,

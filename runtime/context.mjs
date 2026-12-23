@@ -4,6 +4,30 @@ import path from "node:path";
 const MD_LINK_RE = /!?\[[^\]]*\]\(([^)]+)\)/g;
 const NAMED_SKILL_RE = /(?:\*\*([a-z0-9-]+)\*\*\s+skill|(?<![a-zA-Z0-9_/-])\/([a-z][a-z0-9-]+)\b|`([a-z][a-z0-9-]+)`\s+for\s+(?:how|why|the\s+shape))/g;
 
+export function createInstallContext({
+  installMode = "unified",
+  prefix = "rn-",
+  bundleRevision,
+  canonicalCoreRoot,
+  bundleCliPath = null,
+  availableAdapters = [],
+  pinnedAdapterId = null,
+}) {
+  if (!canonicalCoreRoot) {
+    throw new Error("InstallContext requires canonicalCoreRoot");
+  }
+  const resolvedRoot = path.resolve(canonicalCoreRoot);
+  return Object.freeze({
+    installMode,
+    prefix,
+    bundleRevision: bundleRevision ?? null,
+    canonicalCoreRoot: resolvedRoot,
+    bundleCliPath: bundleCliPath ?? path.join(resolvedRoot, "bin", "renacimiento.mjs"),
+    availableAdapters: Object.freeze([...availableAdapters]),
+    pinnedAdapterId,
+  });
+}
+
 export function createEntryContext({
   adapterId,
   adapterVersion,
