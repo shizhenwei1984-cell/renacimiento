@@ -1659,6 +1659,75 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     );
     assert.equal(q12Ok.status, 0);
     assert.equal(q12Ok.json.ledger.seats.a.activeDeliveryId, "q12-next");
+
+    // R9-final: missing requestSha256 -> JOURNAL_DIVERGED; pre-upgrade seal without lastGroupEffectKey recovers from pendingEffects;
+    // returned legacy #2 recovered on crash-before-ledger-save; attempt 11 v1 hash & bare v2-special blocked UNCERTAIN_LAUNCH; competing #2 refusal advances directly to #3!
+    // 1) Missing requestSha256 on cached entry -> JOURNAL_DIVERGED
+    const j81Doc = j81.load();
+    delete j81Doc.entries[collideCid].requestSha256;
+    fs.writeFileSync(j81.journalPath, JSON.stringify(j81Doc, null, 2));
+    const missingShaRes = cli(["dispatch", "answer", "--run", "r8-rev", "--seat", "b", "--request", "q1", "--message", "yes"]);
+    assert.equal(missingShaRes.status, 3);
+    assert.equal(missingShaRes.json.code, "JOURNAL_DIVERGED");
+
+    // 2) Pre-upgrade seal continuation without lastGroupEffectKey recovers effectKey from ledger.pendingEffects!
+    const m9s = createFakeOctopusMcp();
+    const ph9s = path.join(t, "ph9s.json");
+    fs.writeFileSync(ph9s, JSON.stringify({ runId: "r9-seal-upg", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    let s9 = cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph9s]);
+    while (s9.status === 10 && s9.json.calls[0].tool !== "batch_seal") {
+      const c = s9.json.calls[0];
+      s9 = relay(s9, c.kind === "mcp.listTools" ? await m9s.listTools() : await m9s.call(c));
+    }
+    const st9s = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r9-seal-upg" });
+    const l9s = st9s.load();
+    delete l9s.lastGroupEffectKey; // simulate pre-f56e1bd ledger
+    st9s.saveAtomic(l9s);
+    const s9Done = relay(s9, await m9s.call(s9.json.calls[0]));
+    assert.equal(s9Done.status, 11, "pre-upgrade seal must recover effectKey from pendingEffects");
+    assert.equal(s9Done.json.ledger.sealed, true);
+
+    // 3) Returned legacy #2 recovered on crash-before-ledger-save (ANSWERED/0, no duplicate exit 10!)
+    const m9r = createFakeOctopusMcp();
+    const ph9r = path.join(t, "ph9r.json");
+    fs.writeFileSync(ph9r, JSON.stringify({ runId: "r9-ret2", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const r9r = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph9r]), m9r);
+    const r9ra = r9r.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r9-ret2"]), {
+      events: [{ payload: { task_id: r9ra.taskId, delivery_id: r9ra.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    const st9r = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r9-ret2" });
+    const l9r = st9r.load();
+    l9r.answerAttempts = { [`a:${r9ra.activeDeliveryId}:q1`]: 2 };
+    l9r.lastAnswerRefused = { [`a:${r9ra.activeDeliveryId}:q1`]: 1 };
+    st9r.saveAtomic(l9r);
+    const j9r = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r9-ret2" });
+    const cid9r = `oct-reply-a-${r9ra.activeDeliveryId}-q1-2`;
+    const req9r = { kind: "mcp.call", callId: cid9r, server: "octopus-collab", tool: "reply_thread", args: { thread_id: r9ra.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: cid9r };
+    j9r.recordIssued({ callId: cid9r, effectKey: cid9r, safety: "unkeyed", requestPayload: req9r });
+    j9r.recordReturned(cid9r, { ok: true, recorded: true, delivery_id: "ret2-next" });
+    const rec9r = cli(["dispatch", "answer", "--run", "r9-ret2", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(rec9r.status, 0);
+    assert.equal(rec9r.json.ledger.seats.a.activeDeliveryId, "ret2-next");
+
+    // 4) Attempt 11 v1 hash & bare oct-reply-v2-special both stay UNCERTAIN_LAUNCH (3) even with edited text!
+    const m911 = createFakeOctopusMcp();
+    const ph911 = path.join(t, "ph911.json");
+    fs.writeFileSync(ph911, JSON.stringify({ runId: "r9-att11", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const r911 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph911]), m911);
+    const r911a = r911.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r9-att11"]), {
+      events: [{ payload: { task_id: r911a.taskId, delivery_id: r911a.activeDeliveryId, status: "needs_input", request_id: "v2-special", question: "q?" } }],
+    });
+    const st911 = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r9-att11" });
+    const l911 = st911.load();
+    l911.answerAttempts = { [JSON.stringify(["a", r911a.activeDeliveryId, "v2-special"])]: 11 };
+    st911.saveAtomic(l911);
+    const j911 = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r9-att11" });
+    const cid11 = `oct-reply-${crypto.createHash("sha256").update(JSON.stringify(["a", r911a.activeDeliveryId, "v2-special", 11])).digest("hex").slice(0, 24)}`;
+    const req11 = { kind: "mcp.call", callId: cid11, server: "octopus-collab", tool: "reply_thread", args: { thread_id: r911a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: cid11 };
+    j911.recordIssued({ callId: cid11, effectKey: cid11, safety: "unkeyed", requestPayload: req11 });
+    assert.equal(cli(["dispatch", "answer", "--run", "r9-att11", "--seat", "a", "--request", "v2-special", "--message", "no"]).status, 3);
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

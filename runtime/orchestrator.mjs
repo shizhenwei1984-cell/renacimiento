@@ -437,7 +437,12 @@ async function advancePhaseExecution({
         ? ledger.activeWindowSeatIds
         : selectNextLaunchWindow(ledger, maxWindow);
 
-    let lastEffectKey = ledger.lastGroupEffectKey ?? ledger.activeWindowEffectKey ?? `${ledger.runId}-w0`;
+    const persistedIntentKeys = Object.keys(ledger.pendingEffects ?? {});
+    let lastEffectKey =
+      ledger.lastGroupEffectKey ??
+      ledger.activeWindowEffectKey ??
+      (persistedIntentKeys.length > 0 ? persistedIntentKeys[persistedIntentKeys.length - 1] : null) ??
+      `${ledger.runId}-w0`;
     let windowAdmittedCount = 0;
     if (!ledger.groupLaunched) {
       const launched = await launchSeatWindow({
@@ -1226,6 +1231,21 @@ export async function answerDispatchRequest({
   ledger.answerAttempts = ledger.answerAttempts ?? {};
   ledger.lastAnswerRefused = ledger.lastAnswerRefused ?? {};
 
+  const collectCandidateAttempts = () => {
+    const nums = new Set([1]);
+    if (Number.isInteger(ledger.answerAttempts[answerAttemptKey])) nums.add(ledger.answerAttempts[answerAttemptKey]);
+    for (const v of Object.values(ledger.answerAttempts ?? {})) {
+      if (Number.isInteger(v) && v >= 1) nums.add(v);
+    }
+    return [...nums].sort((a, b) => b - a);
+  };
+  const priorV1Hash = (att) =>
+    `oct-reply-${crypto
+      .createHash("sha256")
+      .update(JSON.stringify([seatId ?? null, seat.activeDeliveryId ?? null, nativeRequestId ?? null, att]))
+      .digest("hex")
+      .slice(0, 24)}`;
+
   let relayedCallId = null;
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
@@ -1234,24 +1254,18 @@ export async function answerDispatchRequest({
       relayedCallId = ing.consumedCallIds[0];
     }
   } else {
-    // Check for ANY unresolved in-flight legacy reply_thread entry for this request/seat BEFORE mutating attempt counters or opening a new relay step (F3 #2/#3/#4)
+    // Block ANY unresolved in-flight legacy reply_thread entry for this seat/request (using all persisted attempts, no arbitrary cap!)
     const preDoc = journal.load();
     if (preDoc?.entries) {
-      const priorV1Hash = (att) =>
-        `oct-reply-${crypto
-          .createHash("sha256")
-          .update(JSON.stringify([seatId ?? null, seat.activeDeliveryId ?? null, nativeRequestId ?? null, att]))
-          .digest("hex")
-          .slice(0, 24)}`;
+      const candidateAttempts = collectCandidateAttempts();
+      const v1Hashes = new Set(candidateAttempts.map((a) => priorV1Hash(a)));
       const issuedLegacy = Object.entries(preDoc.entries).find(([cid, ent]) => {
         if (!ent || ent.state !== "issued" || ent.safety !== "unkeyed") return false;
-        if (cid.startsWith("oct-reply-v2-")) return false;
+        if (/^oct-reply-v2-[0-9a-f]{24}$/.test(cid)) return false;
         if (cid === `oct-reply-${nativeRequestId}`) return true;
         if (cid.startsWith(`oct-reply-${nativeRequestId}-`)) return true;
         if (cid.startsWith(`oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-`)) return true;
-        for (let a = 1; a <= 10; a += 1) {
-          if (cid === priorV1Hash(a)) return true;
-        }
+        if (v1Hashes.has(cid)) return true;
         return false;
       });
       if (issuedLegacy) {
@@ -1269,40 +1283,58 @@ export async function answerDispatchRequest({
       store.saveAtomic(ledger);
     }
   }
-  const answerAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
+  let answerAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
 
-  // Determine legacyCallId:
-  // 1) On relay continuation, use the exact consumed callId (HostPort verifies requestSha256 === digestRequest!).
-  // 2) On fresh call, positively match returned pre-upgrade entries via requestSha256 only (retiring bare oct-reply-<req> after attempt 1).
+  // Determine legacyCallId & effective attempt:
+  // 1) On relay continuation, use the exact consumed callId (and infer attempt suffix when present so refusal advances properly).
+  // 2) On fresh call, positively match returned pre-upgrade entries via requestSha256 across persisted candidate attempts (retiring bare oct-reply-<req> after refusal).
   let legacyCallId = relayedCallId;
+  if (relayedCallId) {
+    const mAtt = relayedCallId.match(/-(\d+)$/);
+    if (mAtt) {
+      const parsedAtt = Number.parseInt(mAtt[1], 10);
+      if (Number.isInteger(parsedAtt) && parsedAtt >= answerAttempt) {
+        answerAttempt = parsedAtt;
+        ledger.answerAttempts[answerAttemptKey] = answerAttempt;
+        store.saveAtomic(ledger);
+      }
+    }
+  }
   const jDoc = journal.load();
   if (!legacyCallId && jDoc?.entries && seat.threadId) {
-    const priorV1Cid = `oct-reply-${crypto
-      .createHash("sha256")
-      .update(JSON.stringify([seatId ?? null, seat.activeDeliveryId ?? null, nativeRequestId ?? null, answerAttempt]))
-      .digest("hex")
-      .slice(0, 24)}`;
-    const legacyCandidates = [
-      priorV1Cid,
-      `oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-${answerAttempt}`,
-      `oct-reply-${nativeRequestId}-${answerAttempt}`,
-      ...(answerAttempt === 1 ? [`oct-reply-${nativeRequestId}`] : []),
-    ];
-    for (const cid of legacyCandidates) {
-      const ent = jDoc.entries[cid];
-      if (!ent) continue;
-      const expectedDigest = digestRequest({
-        kind: "mcp.call",
-        callId: cid,
-        server: "octopus-collab",
-        tool: "reply_thread",
-        args: { thread_id: seat.threadId, message, status: "continue" },
-        safety: "unkeyed",
-        effectKey: cid,
-      });
-      if (ent.requestSha256 === expectedDigest) {
-        legacyCallId = cid;
-        break;
+    const candidateAttempts = collectCandidateAttempts();
+    outer: for (const att of candidateAttempts) {
+      // Skip an attempt that was already explicitly refused via recorded:false!
+      if (ledger.lastAnswerRefused[answerAttemptKey] === att) continue;
+      const legacyCandidates = [
+        priorV1Hash(att),
+        `oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-${att}`,
+        `oct-reply-${nativeRequestId}-${att}`,
+        ...(att === 1 && answerAttempt === 1 ? [`oct-reply-${nativeRequestId}`] : []),
+      ];
+      for (const cid of legacyCandidates) {
+        const ent = jDoc.entries[cid];
+        if (!ent) continue;
+        // Skip returned confirmed-refusal entries so retries emit a fresh attempt
+        if (ent.state === "returned" && ent.result?.recorded === false) continue;
+        const expectedDigest = digestRequest({
+          kind: "mcp.call",
+          callId: cid,
+          server: "octopus-collab",
+          tool: "reply_thread",
+          args: { thread_id: seat.threadId, message, status: "continue" },
+          safety: "unkeyed",
+          effectKey: cid,
+        });
+        if (ent.requestSha256 === expectedDigest) {
+          legacyCallId = cid;
+          if (att > answerAttempt) {
+            answerAttempt = att;
+            ledger.answerAttempts[answerAttemptKey] = answerAttempt;
+            store.saveAtomic(ledger);
+          }
+          break outer;
+        }
       }
     }
   }

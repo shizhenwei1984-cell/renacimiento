@@ -138,7 +138,7 @@ export function createJournaledHostPort({
         const doc = journal.load();
         const existing = doc?.entries?.[callId];
         if (existing) {
-          if (existing.requestSha256 && existing.requestSha256 !== reqSha) {
+          if (existing.requestSha256 !== reqSha) {
             const err = new Error(`Journal diverged for callId=${callId}`);
             err.code = "JOURNAL_DIVERGED";
             throw err;
