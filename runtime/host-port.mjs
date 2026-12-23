@@ -34,7 +34,8 @@ function isInsideDir(parent, child) {
   const realParent = safeRealpath(parent);
   const realChild = safeRealpath(child);
   const rel = path.relative(realParent, realChild);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  const escapes = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  return rel === "" || !escapes;
 }
 
 export function buildAllowedProcessEnv(sourceEnv = process.env, hostProcessEnv = []) {

@@ -16,9 +16,18 @@ import {
 import { loadMergedLoaderRoots, selectInstallRoots, verifyGitIgnored } from "./targets.mjs";
 import { listIncompleteJournals, readActiveMap, runSwapTransaction, updateActiveMap } from "./transaction.mjs";
 
-function snapshotDirHashes(dir) {
+function snapshotDirHashes(dir, onlyRelPaths = null) {
   const out = {};
   if (!dir || !fs.existsSync(dir)) return out;
+  if (Array.isArray(onlyRelPaths)) {
+    for (const rel of [...onlyRelPaths].sort()) {
+      const full = path.join(dir, rel);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        out[rel] = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      }
+    }
+    return out;
+  }
   const walk = (cur, relPrefix = "") => {
     for (const ent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const full = path.join(cur, ent.name);
@@ -265,6 +274,7 @@ export async function installDistribution({
     };
   }
 
+  const destRootExistedBefore = fs.existsSync(destRoot);
   fs.mkdirSync(destRoot, { recursive: true });
 
   // 6. Stage thin entries on the SAME filesystem as destRoot
@@ -304,7 +314,7 @@ export async function installDistribution({
   const priorRefs = listRefs(dataRoot).filter((r) => r.kind === "install" && r.refId === `install-${installId}`);
   const entryPaths = plan.map((p) => p.destDir);
 
-  // 7. Execute crash-safe journaled swap transaction
+  // 7. Execute crash-safe journaled swap transaction (re-runs safety preflight under lock AFTER recovery, N1)
   const tx = runSwapTransaction({
     dataRoot,
     targetDir: destRoot,
@@ -313,6 +323,18 @@ export async function installDistribution({
     items: swapItems,
     stageRoot,
     faultAtSwapIndex,
+    onBeforeSwap: () => {
+      for (const item of plan) {
+        const check = inspectTargetSafety(item.destDir, effectiveAdapterId, effectivePrefix, {
+          expectedInstallMode: installMode,
+          expectedProfile: profile,
+        });
+        if (!check.ok) {
+          return { ok: false, code: check.code, cliExit: 4, reason: check.reason, target: item.destDir };
+        }
+      }
+      return { ok: true };
+    },
     onCommitted: () => {
       addRef(dataRoot, bundle.bundleRevision, {
         refId: `install-${installId}`,
@@ -351,8 +373,9 @@ export async function installDistribution({
     return tx;
   }
 
-  // 8. Process attachments (preflight already passed above, R2-10)
+  // 8. Process attachments (if post-swap attach blocks, roll back fresh install so 0 entries leak, R2-10)
   const attachments = [];
+  const createdAttachRefs = [];
   const warnings = [...selectionWarnings];
   for (const attachId of attachList) {
     const attAdapter = attachId === resolvedAdapter?.id ? resolvedAdapter : await loadAdapter(repoRoot, attachId);
@@ -367,13 +390,40 @@ export async function installDistribution({
         env: process.env,
       });
       if (attRes.status === "BLOCKED") {
+        // Roll back newly committed entries if this was a fresh install (R2-10)
+        for (const cr of createdAttachRefs) {
+          removeRef(dataRoot, cr.rev, cr.refId);
+        }
+        if (priorRefs.length === 0) {
+          for (const item of plan) {
+            if (fs.existsSync(item.destDir)) {
+              fs.rmSync(item.destDir, { recursive: true, force: true });
+            }
+          }
+          removeRef(dataRoot, bundle.bundleRevision, `install-${installId}`);
+          updateActiveMap(dataRoot, (map) => {
+            for (const item of plan) delete map.entries[item.destDir];
+            return map;
+          });
+          if (!destRootExistedBefore && fs.existsSync(destRoot)) {
+            try {
+              if (fs.readdirSync(destRoot).length === 0) fs.rmdirSync(destRoot);
+            } catch {
+              // ignore
+            }
+          }
+        }
         return attRes;
       }
       if (attRes.warnings) warnings.push(...attRes.warnings);
-      const pluginInventory = attRes.pluginDir ? snapshotDirHashes(attRes.pluginDir) : null;
-      addRef(dataRoot, bundle.bundleRevision, {
+      // Record ONLY files owned/written by attach() so pre-existing user files are NEVER adopted (R2-07)
+      const pluginInventory = attRes.pluginDir
+        ? snapshotDirHashes(attRes.pluginDir, Array.isArray(attRes.ownedFiles) ? attRes.ownedFiles : null)
+        : null;
+      const attRefRec = addRef(dataRoot, bundle.bundleRevision, {
         refId: `attach-${attachId}-${installId}`,
         kind: "attachment",
+        installId,
         adapterId: attachId,
         targetPath: destRoot,
         bundleRoot: bundle.bundleRoot,
@@ -381,6 +431,7 @@ export async function installDistribution({
         pluginInventory,
         registrationFile: attRes.registrationFile ?? null,
       });
+      createdAttachRefs.push(attRefRec);
       attachments.push({ adapterId: attachId, ...attRes });
     }
   }
@@ -630,12 +681,17 @@ export function uninstallDistribution({
   for (const rev of bundleRevs) {
     removeRef(dataRoot, rev, `install-${installId}`);
   }
-  // Clean up matching attachment refs & unreferenced registrations for this target on full uninstall (R2-02/R2-07)
-  const targetAttachRefs = listRefs(dataRoot).filter(
-    (r) => r.kind === "attachment" && r.targetPath === destRoot && (!adapterId || r.adapterId === adapterId)
-  );
-  for (const attRef of targetAttachRefs) {
-    removeAttachmentRefSafe(attRef);
+  // Clean up ONLY attachments belonging to THIS exact installId when entries were actually uninstalled (N2 / R2-07)
+  if (toRemove.length > 0) {
+    const targetAttachRefs = listRefs(dataRoot).filter(
+      (r) =>
+        r.kind === "attachment" &&
+        r.targetPath === destRoot &&
+        (r.installId === installId || r.refId === `attach-${r.adapterId}-${installId}`)
+    );
+    for (const attRef of targetAttachRefs) {
+      removeAttachmentRefSafe(attRef);
+    }
   }
   updateActiveMap(dataRoot, (map) => {
     for (const dir of toRemove) delete map.entries[dir];

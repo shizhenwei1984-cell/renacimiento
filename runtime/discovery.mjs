@@ -291,19 +291,22 @@ export async function loadAdapter(repoRoot, adapterId, ctx = {}) {
   }
 
   const driverPath = assertSafeContainedFile(entry.dir, entry.manifest.driverEntry);
-  // If running from an installed bundle (or when bundle-manifest.json is present/expected), verify integrity BEFORE import (C04/R2-11)
+  // If running from an installed bundle (including via symlink alias outside bundles/), verify integrity BEFORE import (C04/R2-11)
   const absRoot = path.resolve(repoRoot);
+  const realRoot = fs.existsSync(absRoot) ? fs.realpathSync(absRoot) : absRoot;
   const looksLikeBundleDir =
-    path.basename(path.dirname(absRoot)) === "bundles" || ctx.requireBundleManifest === true;
-  const bundleManifestPath = path.join(absRoot, "bundle-manifest.json");
+    path.basename(path.dirname(absRoot)) === "bundles" ||
+    path.basename(path.dirname(realRoot)) === "bundles" ||
+    ctx.requireBundleManifest === true;
+  const bundleManifestPath = path.join(realRoot, "bundle-manifest.json");
   if (looksLikeBundleDir && !fs.existsSync(bundleManifestPath)) {
-    const err = new Error(`Installed bundle missing bundle-manifest.json at ${absRoot}`);
+    const err = new Error(`Installed bundle missing bundle-manifest.json at ${realRoot}`);
     err.code = "USER_EDITED_TARGET";
     throw err;
   }
   if (fs.existsSync(bundleManifestPath)) {
     const bm = JSON.parse(fs.readFileSync(bundleManifestPath, "utf8"));
-    const relDriver = path.relative(fs.realpathSync(absRoot), driverPath).replaceAll(path.sep, "/");
+    const relDriver = path.relative(realRoot, driverPath).replaceAll(path.sep, "/");
     const expected = bm.entries?.[relDriver];
     const actualSha = crypto.createHash("sha256").update(fs.readFileSync(driverPath)).digest("hex");
     if (!expected || expected.sha256 !== actualSha) {

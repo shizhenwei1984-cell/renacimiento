@@ -185,18 +185,23 @@ export function createDriver({ manifest }) {
       return { commandCount: admissions.length, runId: runObj.runId, groupKey: effectKey, admissions, queuedSeatIds };
     },
 
-    async cancelSeat({ taskId, workspaceRoot = process.cwd(), hostPort = null, orcaBin = null }) {
+    async cancelSeat({ taskId, attempt = 1, workspaceRoot = process.cwd(), hostPort = null, orcaBin = null }) {
       if (!hostPort) return { ok: true, taskId, cancelled: true };
       const bin = resolveOrcaBin(orcaBin);
       const res = await hostPort.process.run({
-        callId: `orca-worker-stop-${taskId}`,
+        callId: `orca-worker-stop-${taskId}-${attempt}`,
         file: bin,
         args: ["worker-stop", "--task", taskId, "--json"],
         cwd: workspaceRoot,
         safety: "keyed",
       });
       if (res.exitCode !== 0) {
-        return { ok: false, taskId, code: "HOST_UNAVAILABLE", reason: `orca worker-stop failed: ${res.stderr}` };
+        return {
+          ok: false,
+          taskId,
+          code: res.exitCode === 2 ? "HOST_CAPABILITY_MISSING" : "HOST_UNAVAILABLE",
+          reason: `orca worker-stop failed (exit ${res.exitCode}): ${res.stderr}`,
+        };
       }
       return { ok: true, taskId, cancelled: true };
     },
@@ -270,6 +275,7 @@ export function createDriver({ manifest }) {
         return {
           status: "ATTACHED",
           pluginDir,
+          ownedFiles: ["orca-plugin.json", "main.mjs"],
           approvalCommand: `orca plugin dev load "${pluginDir}"`,
           warnings: ["INSTALLED_PENDING_APPROVAL"],
         };

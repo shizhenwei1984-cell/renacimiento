@@ -176,19 +176,14 @@ async function launchSeatWindow({
     hostPort,
   });
 
-  // Honor driver BLOCKED refusals AND persist seat blocked state so dispatch status never shows phantom RUNNING (C15 / R2-18)
+  // Honor driver BLOCKED refusals AND persist ALL remaining open seats as blocked so dispatch status never shows phantom RUNNING (C15 / R2-18)
   if (launchRes?.status === "BLOCKED") {
-    for (const sId of windowSeatIds) {
-      const step = reducePhase(ledger, {
-        type: "SEAT_ADMISSION_FAILED",
-        seatId: sId,
-        reason: launchRes.code ?? launchRes.reason ?? "launch_blocked",
-      });
-      ledger = step.nextState;
-    }
-    ledger.activeWindowSeatIds = null;
-    ledger.activeWindowEffectKey = null;
-    ledgerStore.saveAtomic(ledger);
+    ledger = persistBlockedPhase({
+      ledger,
+      ledgerStore,
+      reason: launchRes.code ?? launchRes.reason ?? "launch_blocked",
+      neverLaunched: !ledger.launched,
+    });
     return {
       blocked: true,
       result: {
@@ -231,10 +226,10 @@ async function launchSeatWindow({
       adm
     );
     if (!check.ok || adm.accepted === false || adm.admitted === false) {
-      // Attempt to cancel orphaned worker that failed post-launch admission check (R2-19)
-      if (adm.taskId && typeof adapter.driver.cancelSeat === "function") {
+      // Cancel newly-created orphaned worker that failed post-launch admission check, NEVER a deduplicated pre-existing task (N4 / R2-19)
+      if (adm.taskId && adm.deduplicated !== true && typeof adapter.driver.cancelSeat === "function") {
         try {
-          await adapter.driver.cancelSeat({ taskId: adm.taskId, workspaceRoot: projectRoot, hostPort });
+          await adapter.driver.cancelSeat({ taskId: adm.taskId, attempt: "orphan", workspaceRoot: projectRoot, hostPort });
         } catch (err) {
           if (err instanceof HostCallPendingError) throw err;
         }
@@ -262,7 +257,7 @@ async function launchSeatWindow({
       ledger = step.nextState;
       await executeReducerEffects({ effects: step.effects, adapter, hostPort, projectRoot });
 
-      // Propagate any correlated pending requests surfaced on admission (e.g. T3 exit-2, R2-16)
+      // Propagate correlated pending requests surfaced on admission (e.g. T3 exit-2 already proved native run correlation, R2-16)
       for (const req of adm.pendingRequests ?? []) {
         const reqStep = reducePhase(ledger, {
           type: "HOST_REQUEST_OPENED",
@@ -271,7 +266,9 @@ async function launchSeatWindow({
           taskId: adm.taskId,
           request: {
             nativeRequestId: req.requestId ?? req.nativeRequestId ?? `req-${adm.taskId}`,
-            ownerRunId: req.ownerRunId ?? adm.taskId,
+            ownerRunId: ledger.runId,
+            ownerSeatId: adm.seatId,
+            nativeOwnerRunId: req.ownerRunId ?? adm.taskId,
             kind: req.kind ?? "approval",
             prompt: req.prompt ?? "",
             permittedResponder: req.permittedResponder ?? "human_only",
@@ -290,7 +287,7 @@ async function launchSeatWindow({
   return { blocked: false, ledger, effectKey };
 }
 
-function persistBlockedPhase({ ledger, ledgerStore, reason }) {
+function persistBlockedPhase({ ledger, ledgerStore, reason, neverLaunched = true }) {
   for (const seat of Object.values(ledger.seats ?? {})) {
     if (seat.status === "planned" || seat.status === "queued" || seat.status === "launching") {
       ledger = reducePhase(ledger, {
@@ -299,6 +296,11 @@ function persistBlockedPhase({ ledger, ledgerStore, reason }) {
         reason: reason ?? "phase_blocked",
       }).nextState;
     }
+  }
+  // If ZERO workers were ever launched, a read_only_audited op has no pending post-worker audit -> settle BLOCKED immediately (R2-18)
+  if (neverLaunched && ledger.phaseStatus === "awaiting_audit") {
+    ledger.phaseStatus = "settled";
+    ledger.overallVerdict = "BLOCKED";
   }
   ledger.activeWindowSeatIds = null;
   ledger.activeWindowEffectKey = null;
@@ -768,10 +770,13 @@ export async function resumeDispatchWithPinCheck({
     }
   }
 
-  // Reconcile launched run via driver.reconcile (R2-14: map taskId -> seatId & handle reports/requests!)
+  // Reconcile launched run via driver.reconcile (skip reconcile when resuming an in-flight overflow launch/seal step, R2-14 / R2-15 / N3)
+  const midOverflowContinuation =
+    relayResults !== null &&
+    ((Array.isArray(ledger.activeWindowSeatIds) && ledger.activeWindowSeatIds.length > 0) || Boolean(ledger.pendingOverflowSeal));
   if (wakePayload !== null || ledger.phaseStatus === "open" || ledger.phaseStatus === "draining") {
     try {
-      if (typeof adapter.driver.reconcile === "function") {
+      if (!midOverflowContinuation && typeof adapter.driver.reconcile === "function") {
         const activeSeats = Object.values(ledger.seats).filter(
           (s) => s.taskId && (s.status === "running" || s.status === "awaiting_input")
         );
@@ -780,27 +785,44 @@ export async function resumeDispatchWithPinCheck({
           const events = await adapter.driver.reconcile({ taskIds, hostPort });
           for (const ev of events ?? []) {
             const seat =
+              (ev.taskId ? Object.values(ledger.seats).find((s) => s.taskId && s.taskId === ev.taskId) : null) ??
               (ev.seatId ? ledger.seats[ev.seatId] : null) ??
-              Object.values(ledger.seats).find((s) => s.taskId && s.taskId === ev.taskId) ??
               null;
             if (!seat) continue;
 
             let step = null;
             if (ev.pendingRequest) {
+              // Bind ownerRunId/ownerSeatId defaults when omitted by plain host wait payloads; preserve explicit mismatches (R2-14)
+              const normReq = {
+                ...ev.pendingRequest,
+                ownerRunId: ev.pendingRequest.ownerRunId ?? ledger.runId,
+                ownerSeatId: ev.pendingRequest.ownerSeatId ?? seat.seatId,
+              };
               step = reducePhase(ledger, {
                 type: "HOST_REQUEST_OPENED",
                 seatId: seat.seatId,
                 attemptId: seat.attemptId,
-                taskId: ev.taskId ?? seat.taskId,
-                request: ev.pendingRequest,
+                taskId: ev.taskId ?? null,
+                request: normReq,
               });
             } else if (ev.report && typeof ev.report === "object") {
+              // Reject mismatched report.seatId and never fabricate missing taskId/deliveryId from ledger (N3)
+              if (ev.report.seatId && ev.report.seatId !== seat.seatId) {
+                ledger.lateObservations.push({
+                  type: "SEAT_REPORT",
+                  seatId: seat.seatId,
+                  reportedSeatId: ev.report.seatId,
+                  taskId: ev.taskId ?? null,
+                  reason: "report_seat_mismatch",
+                });
+                continue;
+              }
               step = reducePhase(ledger, {
                 type: "SEAT_REPORT",
                 seatId: seat.seatId,
                 attemptId: ev.report.attemptId ?? seat.attemptId,
-                taskId: ev.taskId ?? seat.taskId,
-                deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                taskId: ev.taskId ?? null,
+                deliveryId: ev.deliveryId ?? null,
                 reportKey: ev.report.reportKey ?? `${seat.seatId}-${seat.attemptId}`,
                 transportStatus: ev.report.transportStatus ?? (ev.report.verdict === "BLOCKED" ? "blocked" : "agreed"),
                 verdict: ev.report.verdict,
@@ -809,12 +831,22 @@ export async function resumeDispatchWithPinCheck({
             } else if (ev.rawOutput) {
               const parsed = parseWorkerReport(ev.rawOutput, { seatId: seat.seatId, attemptId: seat.attemptId });
               if (parsed.ok) {
+                if (parsed.report.seatId && parsed.report.seatId !== seat.seatId) {
+                  ledger.lateObservations.push({
+                    type: "SEAT_REPORT",
+                    seatId: seat.seatId,
+                    reportedSeatId: parsed.report.seatId,
+                    taskId: ev.taskId ?? null,
+                    reason: "report_seat_mismatch",
+                  });
+                  continue;
+                }
                 step = reducePhase(ledger, {
                   type: "SEAT_REPORT",
                   seatId: seat.seatId,
                   attemptId: parsed.report.attemptId,
-                  taskId: ev.taskId ?? seat.taskId,
-                  deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                  taskId: ev.taskId ?? null,
+                  deliveryId: ev.deliveryId ?? null,
                   reportKey: `${seat.seatId}-${parsed.report.attemptId}`,
                   transportStatus: parsed.report.verdict === "BLOCKED" ? "blocked" : "agreed",
                   verdict: parsed.report.verdict,
@@ -825,8 +857,8 @@ export async function resumeDispatchWithPinCheck({
                   type: "SEAT_OBSERVED",
                   seatId: seat.seatId,
                   attemptId: seat.attemptId,
-                  taskId: ev.taskId ?? seat.taskId,
-                  deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                  taskId: ev.taskId ?? null,
+                  deliveryId: ev.deliveryId ?? null,
                   nativeStatus: ev.nativeStatus ?? "done",
                 });
               }
@@ -835,8 +867,8 @@ export async function resumeDispatchWithPinCheck({
                 ...ev,
                 seatId: seat.seatId,
                 attemptId: ev.attemptId ?? seat.attemptId,
-                taskId: ev.taskId ?? seat.taskId,
-                deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                taskId: ev.taskId ?? null,
+                deliveryId: ev.deliveryId ?? null,
               });
             }
             if (step) {
@@ -848,39 +880,83 @@ export async function resumeDispatchWithPinCheck({
         }
       }
 
-      // Refill queued overflow seats when concurrency slots free up (R2-15 / Astra #9 / Opus F8)
+      // Refill queued overflow seats when concurrency slots free up; open a FRESH batch if prior batch was already sealed (R2-15)
       if (ledger.phaseStatus === "open" && ledger.phaseSpec) {
-        const activeCount = Object.values(ledger.seats).filter(
-          (s) => s.status === "launching" || s.status === "running" || s.status === "awaiting_input"
-        ).length;
-        const maxConcurrent = ledger.maxConcurrent ?? Object.keys(ledger.seats).length;
-        const openSlots = Math.max(0, maxConcurrent - activeCount);
-        const queuedNext =
-          Array.isArray(ledger.activeWindowSeatIds) && ledger.activeWindowSeatIds.length > 0
-            ? ledger.activeWindowSeatIds
-            : openSlots > 0
-              ? selectNextLaunchWindow(ledger, openSlots)
-              : [];
-        if (queuedNext.length > 0) {
-          const contract = loadOperationsContract(effectiveRepoRoot);
-          const opSpec = contract.operations[ledger.phaseSpec.operationId];
-          if (opSpec) {
-            const launched = await launchSeatWindow({
-              projectRoot: absProject,
-              ledgerStore: store,
-              ledger,
-              adapter,
-              hostPort,
-              phaseSpec: ledger.phaseSpec,
-              opSpec,
-              windowSeatIds: queuedNext,
-              windowIndex: ledger.launchWindowIndex ?? 1,
-              requestedAuthority: opSpec.authority,
-              independentPlacement: opSpec.placement !== "shared",
-              confinementRequired: opSpec.placement === "independent_confined" || opSpec.placement === "blinded_sanitized",
-            });
-            if (launched.blocked) return launched.result;
-            ledger = launched.ledger;
+        if (ledger.pendingOverflowSeal && typeof adapter.driver.sealPhase === "function" && !ledger.sealed) {
+          const admittedCount = Object.values(ledger.seats).filter((s) => s.status === "running").length;
+          const sealRes = await adapter.driver.sealPhase({
+            batchId: ledger.batchId,
+            phaseId: ledger.phaseSpec.phaseId,
+            expectedCount: admittedCount,
+            idempotencyKey: `${ledger.pendingOverflowSeal}-seal`,
+            hostPort,
+          });
+          ledger = reducePhase(ledger, {
+            type: "PHASE_SEALED",
+            wakeStatus: sealRes?.wakeStatus ?? "armed",
+            deliveryRef: sealRes?.deliveryRef ?? null,
+          }).nextState;
+          ledger.pendingOverflowSeal = null;
+          store.saveAtomic(ledger);
+        } else {
+          const activeCount = Object.values(ledger.seats).filter(
+            (s) => s.status === "launching" || s.status === "running" || s.status === "awaiting_input"
+          ).length;
+          const maxConcurrent = ledger.maxConcurrent ?? Object.keys(ledger.seats).length;
+          const openSlots = Math.max(0, maxConcurrent - activeCount);
+          const queuedNext =
+            Array.isArray(ledger.activeWindowSeatIds) && ledger.activeWindowSeatIds.length > 0
+              ? ledger.activeWindowSeatIds
+              : openSlots > 0
+                ? selectNextLaunchWindow(ledger, openSlots)
+                : [];
+          if (queuedNext.length > 0) {
+            const contract = loadOperationsContract(effectiveRepoRoot);
+            const opSpec = contract.operations[ledger.phaseSpec.operationId];
+            if (opSpec) {
+              // Never delegate overflow seats into an already-sealed Octopus batch (R2-15)
+              if (ledger.sealed && typeof adapter.driver.openPhase === "function") {
+                ledger.phaseOpened = false;
+                ledger.batchId = null;
+                ledger.sealed = false;
+                store.saveAtomic(ledger);
+              }
+              const launched = await launchSeatWindow({
+                projectRoot: absProject,
+                ledgerStore: store,
+                ledger,
+                adapter,
+                hostPort,
+                phaseSpec: ledger.phaseSpec,
+                opSpec,
+                windowSeatIds: queuedNext,
+                windowIndex: ledger.launchWindowIndex ?? 1,
+                requestedAuthority: opSpec.authority,
+                independentPlacement: opSpec.placement !== "shared",
+                confinementRequired: opSpec.placement === "independent_confined" || opSpec.placement === "blinded_sanitized",
+              });
+              if (launched.blocked) return launched.result;
+              ledger = launched.ledger;
+              if (typeof adapter.driver.sealPhase === "function" && !ledger.sealed) {
+                ledger.pendingOverflowSeal = launched.effectKey;
+                store.saveAtomic(ledger);
+                const admittedCount = Object.values(ledger.seats).filter((s) => s.status === "running").length;
+                const sealRes = await adapter.driver.sealPhase({
+                  batchId: ledger.batchId,
+                  phaseId: ledger.phaseSpec.phaseId,
+                  expectedCount: admittedCount,
+                  idempotencyKey: `${launched.effectKey}-seal`,
+                  hostPort,
+                });
+                ledger = reducePhase(ledger, {
+                  type: "PHASE_SEALED",
+                  wakeStatus: sealRes?.wakeStatus ?? "armed",
+                  deliveryRef: sealRes?.deliveryRef ?? null,
+                }).nextState;
+                ledger.pendingOverflowSeal = null;
+                store.saveAtomic(ledger);
+              }
+            }
           }
         }
       }
@@ -934,7 +1010,12 @@ export async function cancelDispatchRun({
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
+  } else {
+    // Advance cancelAttempt on a fresh cancel call so a prior transient failure (e.g. Orca worker-stop exit 1) is NOT replayed forever (Opus-N2)
+    ledger.cancelAttempt = (ledger.cancelAttempt ?? 0) + 1;
+    store.saveAtomic(ledger);
   }
+  const cancelAttempt = ledger.cancelAttempt ?? 1;
   const hostPort = createJournaledHostPort({
     journal,
     projectRoot: absProject,
@@ -955,7 +1036,7 @@ export async function cancelDispatchRun({
         continue;
       }
       try {
-        const res = await adapter.driver.cancelSeat({ taskId: seat.taskId, workspaceRoot: absProject, hostPort });
+        const res = await adapter.driver.cancelSeat({ taskId: seat.taskId, attempt: cancelAttempt, workspaceRoot: absProject, hostPort });
         if (res?.ok === false) {
           uncancelled.push({ seatId: seat.seatId, taskId: seat.taskId, code: res.code ?? "HOST_UNAVAILABLE", reason: res.reason ?? "Host cancellation failed" });
           continue;

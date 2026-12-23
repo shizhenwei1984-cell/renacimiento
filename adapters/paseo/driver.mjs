@@ -48,7 +48,17 @@ function probeServerVisibility({ binName, envVar, expectedServer, targetDir, pro
       reason: `Server "${safeBin}" did not attest ${expectedServer} visibility for ${probePath}`,
     };
   }
-  return { ok: true, version: String(parsed.version ?? "unknown"), verifiedPath: parsed.verifiedPath ?? probePath };
+  const canonicalProbe = fs.existsSync(probePath) ? fs.realpathSync(probePath) : probePath;
+  const rawVerified = typeof parsed.verifiedPath === "string" ? path.resolve(parsed.verifiedPath) : null;
+  const canonicalVerified = rawVerified && fs.existsSync(rawVerified) ? fs.realpathSync(rawVerified) : rawVerified;
+  if (!canonicalVerified || canonicalVerified !== canonicalProbe) {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server "${safeBin}" attested visibility for "${parsed.verifiedPath}" instead of requested "${probePath}"`,
+    };
+  }
+  return { ok: true, version: String(parsed.version ?? "unknown"), verifiedPath: canonicalVerified };
 }
 
 export function createDriver({ manifest }) {

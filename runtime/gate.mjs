@@ -27,7 +27,8 @@ function isSameOrInsideDir(parent, child) {
   const realParent = canonicalizePath(parent);
   const realChild = canonicalizePath(child);
   const rel = path.relative(realParent, realChild);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  const escapes = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  return rel === "" || !escapes;
 }
 
 export function loadOperationsContract(repoRoot) {

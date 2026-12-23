@@ -175,8 +175,10 @@ export function verifyGitIgnored(projectRoot, targetDir) {
   }
   const probeBase = rel.replace(/\/$/, "");
   const probePaths = [
-    `${probeBase}/.renacimiento-ignore-probe`,
-    `${probeBase}/__renacimiento_probe__/entry.txt`,
+    `${probeBase}/SKILL.md`,
+    `${probeBase}/rn-probe/SKILL.md`,
+    `${probeBase}/rn-probe/.renacimiento-owner.json`,
+    `${probeBase}/__renacimiento_probe__/probe.bin`,
   ];
   try {
     for (const pp of probePaths) {

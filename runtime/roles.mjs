@@ -282,13 +282,13 @@ function applyBudgetToBinding(binding, budget, budgetFixed, advertisedCatalog, w
     peerInfo &&
     peerInfo.modelPolicy !== "opaque" &&
     Array.isArray(peerInfo.models) &&
-    peerInfo.models.length > 0 &&
+    (peerInfo.modelPolicy === "advertised" || peerInfo.models.length > 0) &&
     !peerInfo.models.includes(cloned.model)
   ) {
     return {
       ok: false,
       code: "ROLE_OPTION_STALE",
-      error: `Unadvertised model "${cloned.model}" for peer "${cloned.target?.peer}" (allowed: ${peerInfo.models.join(", ")})`,
+      error: `Unadvertised model "${cloned.model}" for peer "${cloned.target?.peer}" (allowed: ${peerInfo.models.join(", ") || "none"})`,
     };
   }
   if (cloned.options?.effort) {

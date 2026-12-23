@@ -144,7 +144,7 @@ export function createDriver({ manifest }) {
         return { batchId, state: "open", joinPolicy: "all", wakePolicy: "idle_only" };
       }
       const res = await hostPort.mcp.call({
-        callId: `oct-batch-open-${phaseId}`,
+        callId: `oct-batch-open-${idempotencyKey ?? phaseId}`,
         server: "octopus-collab",
         tool: "batch_open",
         args: {
@@ -267,18 +267,36 @@ export function createDriver({ manifest }) {
         args: { thread_id: threadId, message, status: "continue" },
         safety: "unkeyed",
       });
+      if (res?.ok === false || res?.recorded === false) {
+        return {
+          ok: false,
+          seatId,
+          nativeRequestId,
+          code: res?.code ?? "HOST_UNAVAILABLE",
+          reason: res?.reason ?? "Octopus reply_thread rejected",
+        };
+      }
       return { ok: true, seatId, nativeRequestId, newDeliveryId: res?.delivery_id ?? newDeliveryId ?? null };
     },
 
-    async cancelSeat({ taskId, hostPort = null }) {
+    async cancelSeat({ taskId, attempt = 1, hostPort = null }) {
       if (!hostPort) return { ok: true, taskId, cancelled: true };
-      await hostPort.mcp.call({
-        callId: `oct-cancel-${taskId}`,
+      const res = await hostPort.mcp.call({
+        callId: `oct-cancel-${taskId}-${attempt}`,
         server: "octopus-collab",
         tool: "cancel_task",
         args: { task_id: taskId },
         safety: "keyed",
       });
+      if (res?.ok === false || res?.cancelled === false) {
+        return {
+          ok: false,
+          taskId,
+          cancelled: false,
+          code: res?.code ?? "HOST_UNAVAILABLE",
+          reason: res?.reason ?? "Octopus cancel_task rejected",
+        };
+      }
       return { ok: true, taskId, cancelled: true };
     },
 

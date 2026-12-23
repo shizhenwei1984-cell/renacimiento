@@ -47,19 +47,32 @@ export function recoverJournalIfPresent(journalPath) {
     return { recovered: true };
   }
 
-  // Candidate dirs that may contain newly-published files: committed + inFlight (covers crash between rename and committed persist, R2-09)
-  const candidateSet = new Set([...(j.committed ?? []), ...(j.inFlight ?? [])]);
-  // Also include any destDir that has an existing backupDir in backups/backupPlan (if crash hit right after stagedDir->destDir!)
+  // Build backup lookup by destDir (includes ALL planned/recorded backups so we detect already-restored entries on repeat recovery, R2-09)
+  const backupByDest = new Map();
   for (const b of [...(j.backups ?? []), ...(j.backupPlan ?? [])]) {
-    if (b?.backupDir && fs.existsSync(b.backupDir) && b?.destDir && fs.existsSync(b.destDir)) {
-      candidateSet.add(b.destDir);
+    if (b?.destDir && b?.backupDir && !backupByDest.has(b.destDir)) {
+      backupByDest.set(b.destDir, b.backupDir);
+    }
+  }
+
+  // Candidate dirs that may contain newly-published files: committed + inFlight + any destDir with an existing backupDir
+  const candidateSet = new Set([...(j.committed ?? []), ...(j.inFlight ?? [])]);
+  for (const [destDir, backupDir] of backupByDest.entries()) {
+    if (fs.existsSync(backupDir) && fs.existsSync(destDir)) {
+      candidateSet.add(destDir);
     }
   }
   const candidates = [...candidateSet];
 
-  // Verify EVERY candidate destDir is unmodified and owned by this install before deleting it during rollback (C03/R2-09)
+  // Determine which candidates actually still hold newly-published content (vs already-restored backups whose backupDir is gone, R2-09)
+  const toDelete = [];
   for (const destDir of candidates) {
     if (!fs.existsSync(destDir)) continue;
+    const backupDir = backupByDest.get(destDir);
+    if (backupDir && !fs.existsSync(backupDir)) {
+      // Backup was already renamed back to destDir before a second crash: NEVER delete the restored tree!
+      continue;
+    }
     const check = inspectTargetSafety(destDir, j.adapterId ?? null, j.prefix ?? "", {
       expectedInstallMode: j.installMode ?? null,
       expectedProfile: j.profile ?? null,
@@ -71,28 +84,22 @@ export function recoverJournalIfPresent(journalPath) {
         reason: `Refusing recovery rollback because published entry was edited (${destDir}): ${check.reason}`,
       };
     }
+    toDelete.push(destDir);
   }
+  const toDeleteSet = new Set(toDelete);
 
-  // Build backup lookup by destDir
-  const backupByDest = new Map();
-  for (const b of [...(j.backups ?? []), ...(j.backupPlan ?? [])]) {
-    if (b?.destDir && b?.backupDir && !backupByDest.has(b.destDir)) {
-      backupByDest.set(b.destDir, b.backupDir);
-    }
-  }
-
-  // Roll back incrementally, persisting journal after each entry so a second crash mid-rollback never deletes a restored backup (R2-09)
+  // Roll back incrementally, persisting journal after each entry (R2-09)
   const remainingCommitted = new Set(j.committed ?? []);
   const remainingInFlight = new Set(j.inFlight ?? []);
   for (const destDir of candidates) {
     const backupDir = backupByDest.get(destDir);
-    if (fs.existsSync(destDir)) {
+    if (toDeleteSet.has(destDir) && fs.existsSync(destDir)) {
       fs.rmSync(destDir, { recursive: true, force: true });
     }
     if (backupDir && fs.existsSync(backupDir)) {
       fs.renameSync(backupDir, destDir);
-      backupByDest.delete(destDir);
     }
+    backupByDest.delete(destDir);
     remainingCommitted.delete(destDir);
     remainingInFlight.delete(destDir);
     j.committed = [...remainingCommitted];
@@ -151,6 +158,7 @@ export function runSwapTransaction({
   ownerMeta = {},
   items,
   stageRoot,
+  onBeforeSwap = null,
   onCommitted,
   faultAtSwapIndex = null,
 }) {
@@ -170,6 +178,21 @@ export function runSwapTransaction({
             cliExit: rec.code === "USER_EDITED_TARGET" ? 4 : 6,
             reason: rec.reason,
           };
+        }
+
+        // Always re-run destination safety preflight under the lock AFTER recovery (fixes N1 / S1)!
+        if (typeof onBeforeSwap === "function") {
+          const pre = onBeforeSwap();
+          if (pre && pre.ok === false) {
+            if (fs.existsSync(stageRoot)) fs.rmSync(stageRoot, { recursive: true, force: true });
+            return {
+              status: "REFUSED",
+              code: pre.code ?? "USER_EDITED_TARGET",
+              cliExit: pre.cliExit ?? 4,
+              reason: pre.reason,
+              target: pre.target,
+            };
+          }
         }
 
         const backupPlan = items
