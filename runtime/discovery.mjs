@@ -291,11 +291,19 @@ export async function loadAdapter(repoRoot, adapterId, ctx = {}) {
   }
 
   const driverPath = assertSafeContainedFile(entry.dir, entry.manifest.driverEntry);
-  // If running from an installed bundle, verify driverEntry SHA-256 against bundle-manifest.json before import (C04)
-  const bundleManifestPath = path.join(repoRoot, "bundle-manifest.json");
+  // If running from an installed bundle (or when bundle-manifest.json is present/expected), verify integrity BEFORE import (C04/R2-11)
+  const absRoot = path.resolve(repoRoot);
+  const looksLikeBundleDir =
+    path.basename(path.dirname(absRoot)) === "bundles" || ctx.requireBundleManifest === true;
+  const bundleManifestPath = path.join(absRoot, "bundle-manifest.json");
+  if (looksLikeBundleDir && !fs.existsSync(bundleManifestPath)) {
+    const err = new Error(`Installed bundle missing bundle-manifest.json at ${absRoot}`);
+    err.code = "USER_EDITED_TARGET";
+    throw err;
+  }
   if (fs.existsSync(bundleManifestPath)) {
     const bm = JSON.parse(fs.readFileSync(bundleManifestPath, "utf8"));
-    const relDriver = path.relative(fs.realpathSync(repoRoot), driverPath).replaceAll(path.sep, "/");
+    const relDriver = path.relative(fs.realpathSync(absRoot), driverPath).replaceAll(path.sep, "/");
     const expected = bm.entries?.[relDriver];
     const actualSha = crypto.createHash("sha256").update(fs.readFileSync(driverPath)).digest("hex");
     if (!expected || expected.sha256 !== actualSha) {

@@ -48,20 +48,42 @@ export function buildAllowedProcessEnv(sourceEnv = process.env, hostProcessEnv =
 }
 
 export function resolveSafeHostExecutable(file, projectRoot, sourceEnv = process.env, cwd = process.cwd()) {
-  let resolved = file;
+  if (typeof file !== "string" || !file.trim()) {
+    const err = new Error("Empty host executable");
+    err.code = "HOST_NOT_FOUND";
+    throw err;
+  }
+  let resolved = null;
   if (path.isAbsolute(file)) {
     resolved = path.resolve(file);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      const err = new Error(`Host executable not found: ${resolved}`);
+      err.code = "HOST_NOT_FOUND";
+      throw err;
+    }
   } else if (file.includes("/") || file.includes("\\")) {
     resolved = path.resolve(cwd, file);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      const err = new Error(`Host executable not found: ${resolved}`);
+      err.code = "HOST_NOT_FOUND";
+      throw err;
+    }
   } else {
-    const pathDirs = (sourceEnv.PATH || "").split(path.delimiter).filter(Boolean);
+    // Do NOT strip empty PATH entries: POSIX treats an empty entry as cwd (R2-01 / Opus F1).
+    const rawPath = typeof sourceEnv.PATH === "string" ? sourceEnv.PATH : "";
+    const pathDirs = rawPath === "" ? [] : rawPath.split(path.delimiter);
     for (const d of pathDirs) {
-      const absDir = path.isAbsolute(d) ? d : path.resolve(cwd, d);
+      const absDir = d === "" ? path.resolve(cwd) : path.isAbsolute(d) ? d : path.resolve(cwd, d);
       const cand = path.join(absDir, file);
       if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
         resolved = cand;
         break;
       }
+    }
+    if (!resolved) {
+      const err = new Error(`Host executable not found: ${file}`);
+      err.code = "HOST_NOT_FOUND";
+      throw err;
     }
   }
   if (process.platform === "win32" && /\.cmd$/i.test(resolved)) {
@@ -69,7 +91,7 @@ export function resolveSafeHostExecutable(file, projectRoot, sourceEnv = process
     err.code = "HOST_CLI_SHIM_UNSUPPORTED";
     throw err;
   }
-  if (projectRoot && path.isAbsolute(resolved) && isInsideDir(projectRoot, resolved)) {
+  if (projectRoot && isInsideDir(projectRoot, resolved)) {
     const err = new Error(`Refused host executable inside project root: ${resolved}`);
     err.code = "HOST_EXECUTABLE_UNTRUSTED";
     throw err;

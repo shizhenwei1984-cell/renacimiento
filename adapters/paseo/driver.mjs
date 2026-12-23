@@ -1,19 +1,60 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { resolveSafeHostExecutable } from "../../runtime/host-port.mjs";
 
-function probeLocalServer(binName, envVar, env = process.env) {
-  const bin = env[envVar] || binName;
-  const res = spawnSync(bin, ["--version"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  if (res.error || res.status !== 0) {
-    return { ok: false, reason: `Local server "${bin}" not reachable or failed --version` };
+function probeServerVisibility({ binName, envVar, expectedServer, targetDir, projectRoot, env = process.env, cwd = process.cwd() }) {
+  const rawBin = env[envVar] || binName;
+  let safeBin;
+  try {
+    safeBin = resolveSafeHostExecutable(rawBin, projectRoot, env, cwd);
+  } catch (err) {
+    const code = err.code === "HOST_EXECUTABLE_UNTRUSTED" || err.code === "HOST_CLI_SHIM_UNSUPPORTED"
+      ? err.code
+      : "SERVER_VISIBILITY_UNPROVEN";
+    return { ok: false, code, reason: err.message };
   }
-  return { ok: true, version: res.stdout.trim() };
+  const probePath = targetDir ? path.resolve(targetDir) : null;
+  if (!probePath) {
+    return { ok: false, code: "SERVER_VISIBILITY_UNPROVEN", reason: "Missing targetDir for server visibility check" };
+  }
+  const res = spawnSync(safeBin, ["skills", "verify", "--path", probePath, "--json"], {
+    env,
+    shell: false,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (res.error || res.status !== 0) {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server visibility probe failed for "${safeBin}" (status=${res.status ?? "err"})`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout.trim());
+  } catch {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server "${safeBin}" did not return structured visibility proof JSON`,
+    };
+  }
+  if (parsed?.server !== expectedServer || parsed?.visible !== true || parsed?.providerReadable !== true) {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server "${safeBin}" did not attest ${expectedServer} visibility for ${probePath}`,
+    };
+  }
+  return { ok: true, version: String(parsed.version ?? "unknown"), verifiedPath: parsed.verifiedPath ?? probePath };
 }
 
 export function createDriver({ manifest }) {
   return {
     id: manifest.id,
+    requiresPreparedWorkspace: true,
 
     async probeRuntime({ workspaceRoot, route = "attached_mcp", hostPort = null, overrides = {} } = {}) {
       if (!hostPort) {
@@ -102,7 +143,15 @@ export function createDriver({ manifest }) {
       };
     },
 
-    async launchGroup({ effectKey, orderedSeats = [], workspaceId = null, placement = "independent_placed", hostPort = null }) {
+    async launchGroup({
+      effectKey,
+      orderedSeats = [],
+      workspaceId = null,
+      workspacePath = null,
+      placement = "independent_placed",
+      requestedAuthority = null,
+      hostPort = null,
+    }) {
       if (placement !== "shared" && !workspaceId) {
         return {
           status: "BLOCKED",
@@ -110,6 +159,7 @@ export function createDriver({ manifest }) {
           reason: "Paseo placed operations MUST supply workspaceId (never omit workspaceId)",
         };
       }
+      const defaultAuth = requestedAuthority ?? (placement === "shared" ? "read_only_audited" : "write_isolated");
       if (!hostPort) {
         return {
           commandCount: orderedSeats.length,
@@ -119,6 +169,8 @@ export function createDriver({ manifest }) {
             admitted: true,
             accepted: true,
             taskId: `paseo_ag_${effectKey}_${idx + 1}`,
+            workingDirectory: workspacePath ?? `/tmp/paseo-ws-${workspaceId ?? "shared"}`,
+            effectiveAuthority: s.authority ?? defaultAuth,
           })),
         };
       }
@@ -143,7 +195,8 @@ export function createDriver({ manifest }) {
           accepted: Boolean(ag.agentId),
           taskId: ag.agentId ?? null,
           deliveryId: ag.subscriptionId ?? ag.agentId ?? null,
-          workingDirectory: ag.workingDirectory ?? null,
+          workingDirectory: ag.workingDirectory ?? workspacePath ?? null,
+          effectiveAuthority: ag.effectiveAuthority ?? seat.authority ?? defaultAuth,
         });
       }
       return { commandCount: admissions.length, groupKey: effectKey, admissions };
@@ -203,33 +256,42 @@ export function createDriver({ manifest }) {
     },
 
     distribution: {
-      async attach({ dataRoot, targetDir, bundleRoot, bundleRevision, env = process.env }) {
-        // Require live local Paseo server proof AND worker-visible target readability (C13)
-        const srv = probeLocalServer("paseo", "PASEO_SERVER_BIN", env);
+      async preflightAttach({ targetDir, projectRoot = process.cwd(), env = process.env }) {
+        const srv = probeServerVisibility({
+          binName: "paseo",
+          envVar: "PASEO_SERVER_BIN",
+          expectedServer: "paseo",
+          targetDir,
+          projectRoot,
+          env,
+        });
         if (!srv.ok) {
           return {
             status: "BLOCKED",
-            code: "SERVER_VISIBILITY_UNPROVEN",
+            code: srv.code,
             cliExit: 3,
             reason: `Cannot verify Paseo server visibility: ${srv.reason}`,
           };
         }
-        if (!targetDir || !fs.existsSync(targetDir)) {
+        return { status: "OK", serverVersion: srv.version, verifiedPath: srv.verifiedPath };
+      },
+
+      async attach({ dataRoot, targetDir, projectRoot = process.cwd(), bundleRoot, bundleRevision, env = process.env }) {
+        // Require safe host executable + real server visibility JSON proof (R2-02)
+        const srv = probeServerVisibility({
+          binName: "paseo",
+          envVar: "PASEO_SERVER_BIN",
+          expectedServer: "paseo",
+          targetDir,
+          projectRoot,
+          env,
+        });
+        if (!srv.ok) {
           return {
             status: "BLOCKED",
-            code: "SERVER_VISIBILITY_UNPROVEN",
+            code: srv.code,
             cliExit: 3,
-            reason: `Paseo worker-visible target root not readable: ${targetDir}`,
-          };
-        }
-        try {
-          fs.accessSync(targetDir, fs.constants.R_OK);
-        } catch {
-          return {
-            status: "BLOCKED",
-            code: "SERVER_VISIBILITY_UNPROVEN",
-            cliExit: 3,
-            reason: `Paseo target root unreadable: ${targetDir}`,
+            reason: `Cannot verify Paseo server visibility: ${srv.reason}`,
           };
         }
         const regDir = path.join(dataRoot, "registrations");

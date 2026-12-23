@@ -293,12 +293,29 @@ export function createDriver({ manifest }) {
         args: { after_seq: 0, ids: taskIds, timeout_seconds: 0 },
         safety: "read",
       });
-      return (res?.events ?? []).map((ev) => ({
-        type: "SEAT_OBSERVED",
-        taskId: ev.payload?.task_id ?? null,
-        deliveryId: ev.payload?.result_delivery_id ?? ev.payload?.delivery_id ?? null,
-        nativeStatus: ev.payload?.status ?? "running",
-      }));
+      return (res?.events ?? []).map((ev) => {
+        const p = ev.payload ?? {};
+        const pendingRequest =
+          p.status === "needs_input" || p.pending_request
+            ? p.pending_request ?? {
+                nativeRequestId: p.request_id ?? p.delivery_id ?? `req-${p.task_id ?? "unknown"}`,
+                kind: p.request_kind ?? "question",
+                prompt: p.question ?? p.message ?? "",
+                permittedResponder: p.permitted_responder ?? "coordinator",
+                allowedCoordinatorActions: p.allowed_coordinator_actions ?? ["reply"],
+              }
+            : null;
+        return {
+          type: "SEAT_OBSERVED",
+          seatId: p.seat_id ?? null,
+          taskId: p.task_id ?? null,
+          deliveryId: p.result_delivery_id ?? p.delivery_id ?? null,
+          nativeStatus: p.status ?? "running",
+          rawOutput: p.raw_output ?? p.message ?? null,
+          report: p.report ?? null,
+          pendingRequest,
+        };
+      });
     },
 
     async reconcileUncertainEffect({ effectKey }) {

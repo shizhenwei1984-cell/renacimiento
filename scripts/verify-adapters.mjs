@@ -128,19 +128,14 @@ async function main() {
     try {
       const targetDir = path.join(tmp, "installed");
       const inst = await installAdapter({ repoRoot: REPO_ROOT, adapter, targetDir });
-      // For server_verified adapters without a local server on PATH, SERVER_VISIBILITY_UNPROVEN is the required fail-closed result!
+      // For server_verified adapters without a local server on PATH, SERVER_VISIBILITY_UNPROVEN is the required fail-closed result with ZERO partial install (R2-10)!
       if (
         adapter.manifest.distributionMode === "server_verified" &&
         inst.status === "BLOCKED" &&
         inst.code === "SERVER_VISIBILITY_UNPROVEN"
       ) {
-        const doc = doctorInstallation({ repoRoot: REPO_ROOT, targetDir, adapterId: id, prefix: adapter.manifest.defaultPrefix });
-        if (!doc.ok) {
-          errors.push(`[doctor:${id}] ${doc.issues.join("; ")}`);
-        }
-        const uninst = uninstallAdapter({ repoRoot: REPO_ROOT, targetDir, adapterId: id, prefix: adapter.manifest.defaultPrefix });
-        if (uninst.status !== "UNINSTALLED") {
-          errors.push(`[uninstall:${id}] failed: ${uninst.code} ${uninst.reason}`);
+        if (fs.existsSync(targetDir)) {
+          errors.push(`[install:${id}] failed attach leaked partial targetDir: ${targetDir}`);
         }
       } else if (inst.status !== "INSTALLED") {
         errors.push(`[install:${id}] failed: ${inst.code} ${inst.reason}`);

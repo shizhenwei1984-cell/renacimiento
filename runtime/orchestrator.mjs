@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
+import { verifyImmutableBundle } from "../distribution/bundle.mjs";
 import { resolveActiveAde, validateResumePin } from "./ade-resolver.mjs";
 import { loadAdapter } from "./discovery.mjs";
 import { createInitialPhaseLedger, reducePhase, selectNextLaunchWindow } from "./dispatch-reducer.mjs";
@@ -17,6 +18,7 @@ export function verdictToCliExit(verdict) {
   if (verdict === "PASS") return 0;
   if (verdict === "ISSUES" || verdict === "INCOMPLETE") return 7;
   if (verdict === "BLOCKED") return 3;
+  if (verdict === "CANCELLED" || verdict === "FAILED") return 1;
   return 1;
 }
 
@@ -37,35 +39,319 @@ function detectInstalledBundleMeta(repoRoot) {
 function runReadonlyGuard(repoRoot, action, projectRoot, snapshotFile) {
   const guard = path.join(repoRoot, "shared", "readonly_guard.py");
   if (!fs.existsSync(guard)) return { ok: false, violations: ["readonly_guard.py missing"] };
-  const args = action === "snapshot" ? [guard, "snapshot", "--repo", projectRoot, "--out", snapshotFile] : [guard, "verify", "--repo", projectRoot, "--baseline", snapshotFile];
+  // shared/readonly_guard.py verify uses --snapshot (R2-06 / Astra #4)
+  const args =
+    action === "snapshot"
+      ? [guard, "snapshot", "--repo", projectRoot, "--out", snapshotFile]
+      : [guard, "verify", "--repo", projectRoot, "--snapshot", snapshotFile];
   const res = spawnSync("python3", args, { encoding: "utf8" });
   if (res.status === 0) return { ok: true, violations: [] };
   return { ok: false, violations: [res.stdout.trim() || res.stderr.trim() || `readonly_guard exit ${res.status}`] };
+}
+
+function detectGitBranchAndHead(projectRoot) {
+  let branchRef = null;
+  let headSha = null;
+  try {
+    branchRef = execFileSync("git", ["symbolic-ref", "HEAD"], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    branchRef = null;
+  }
+  try {
+    headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    headSha = null;
+  }
+  return { branchRef, headSha };
+}
+
+async function executeReducerEffects({ effects = [], adapter, hostPort, projectRoot }) {
+  for (const eff of effects) {
+    if ((eff.type === "CANCEL_SEAT" || eff.type === "CANCEL_ORPHAN_SEAT") && eff.taskId) {
+      if (typeof adapter?.driver?.cancelSeat === "function") {
+        await adapter.driver.cancelSeat({ taskId: eff.taskId, workspaceRoot: projectRoot, hostPort });
+      }
+    }
+  }
+}
+
+function finalizeAuditIfAwaiting({ repoRoot, projectRoot, ledgerStore, ledger }) {
+  if (ledger.phaseStatus !== "awaiting_audit") return ledger;
+  if (!ledger.auditBaselinePath || !fs.existsSync(ledger.auditBaselinePath)) {
+    ledger = reducePhase(ledger, {
+      type: "AUDIT_GUARD_RESULT",
+      clean: false,
+      violations: ["Missing pre-launch readonly_guard baseline snapshot"],
+    }).nextState;
+    ledgerStore.saveAtomic(ledger);
+    return ledger;
+  }
+  const verify = runReadonlyGuard(repoRoot, "verify", projectRoot, ledger.auditBaselinePath);
+  ledger = reducePhase(ledger, {
+    type: "AUDIT_GUARD_RESULT",
+    clean: verify.ok,
+    violations: verify.violations,
+  }).nextState;
+  ledgerStore.saveAtomic(ledger);
+  return ledger;
+}
+
+async function launchSeatWindow({
+  projectRoot,
+  ledgerStore,
+  ledger,
+  adapter,
+  hostPort,
+  phaseSpec,
+  opSpec,
+  windowSeatIds,
+  windowIndex,
+  requestedAuthority,
+  independentPlacement,
+  confinementRequired,
+}) {
+  const windowSeats = (phaseSpec.seats ?? []).filter((s) => windowSeatIds.includes(s.seatId));
+  const effectKey =
+    ledger.activeWindowEffectKey ??
+    computeEffectKey({
+      scopeKind: "run",
+      scopeId: ledger.runId,
+      phaseId: phaseSpec.phaseId,
+      effectKind: "launchGroup",
+      seats: windowSeatIds,
+      attemptId: 1,
+      window: windowIndex,
+      ordinal: 0,
+    });
+
+  if (!ledger.activeWindowEffectKey) {
+    const requestDigest = digestRequest({ runId: ledger.runId, phaseId: phaseSpec.phaseId, seatIds: windowSeatIds, windowIndex });
+    const step = reducePhase(ledger, {
+      type: "GROUP_LAUNCH_INTENT",
+      effectKey,
+      requestDigest,
+      seatIds: windowSeatIds,
+    });
+    ledger = step.nextState;
+    ledger.activeWindowSeatIds = windowSeatIds;
+    ledger.activeWindowEffectKey = effectKey;
+    ledgerStore.saveAtomic(ledger);
+    await executeReducerEffects({ effects: step.effects, adapter, hostPort, projectRoot });
+  }
+
+  if (typeof adapter.driver.openPhase === "function" && !ledger.phaseOpened) {
+    const openRes = await adapter.driver.openPhase({
+      phaseId: phaseSpec.phaseId,
+      idempotencyKey: `${effectKey}-open`,
+      hostPort,
+    });
+    ledger.phaseOpened = true;
+    ledger.batchId = openRes?.batchId ?? null;
+    ledgerStore.saveAtomic(ledger);
+  }
+
+  const launchRes = await adapter.driver.launchGroup({
+    runId: ledger.runId,
+    phaseId: phaseSpec.phaseId,
+    batchId: ledger.batchId ?? undefined,
+    route: ledger.pinnedDomain.route,
+    effectKey,
+    orderedSeats: windowSeats,
+    placement: opSpec.placement,
+    requestedAuthority,
+    authorization: phaseSpec.authorization ?? null,
+    worktree: phaseSpec.worktree ?? projectRoot,
+    workspaceRoot: projectRoot,
+    workspaceId: ledger.preparedWorkspaceId ?? null,
+    workspacePath: ledger.preparedWorkspacePath ?? null,
+    runStorageDir: ledgerStore.runDir,
+    hostPort,
+  });
+
+  // Honor driver BLOCKED refusals AND persist seat blocked state so dispatch status never shows phantom RUNNING (C15 / R2-18)
+  if (launchRes?.status === "BLOCKED") {
+    for (const sId of windowSeatIds) {
+      const step = reducePhase(ledger, {
+        type: "SEAT_ADMISSION_FAILED",
+        seatId: sId,
+        reason: launchRes.code ?? launchRes.reason ?? "launch_blocked",
+      });
+      ledger = step.nextState;
+    }
+    ledger.activeWindowSeatIds = null;
+    ledger.activeWindowEffectKey = null;
+    ledgerStore.saveAtomic(ledger);
+    return {
+      blocked: true,
+      result: {
+        status: "BLOCKED",
+        code: launchRes.code ?? "HOST_UNAVAILABLE",
+        cliExit: 3,
+        runId: ledger.runId,
+        reason: launchRes.reason,
+        ledger,
+      },
+    };
+  }
+
+  // Keep any driver-reported queued seats in "queued" state (C07)
+  for (const qId of launchRes?.queuedSeatIds ?? []) {
+    if (ledger.seats[qId] && ledger.seats[qId].status === "launching") {
+      ledger.seats[qId].status = "queued";
+    }
+  }
+
+  for (const adm of launchRes.admissions ?? []) {
+    if (adm.status === "BLOCKED") {
+      const step = reducePhase(ledger, {
+        type: "SEAT_ADMISSION_FAILED",
+        seatId: adm.seatId,
+        reason: adm.code ?? adm.reason ?? "admission_blocked",
+      });
+      ledger = step.nextState;
+      await executeReducerEffects({ effects: step.effects, adapter, hostPort, projectRoot });
+      continue;
+    }
+    const check = verifyAdmission(
+      {
+        freshSeat: true,
+        authority: requestedAuthority,
+        confinementRequired,
+        independentPlacement,
+        callerRoot: projectRoot,
+      },
+      adm
+    );
+    if (!check.ok || adm.accepted === false || adm.admitted === false) {
+      // Attempt to cancel orphaned worker that failed post-launch admission check (R2-19)
+      if (adm.taskId && typeof adapter.driver.cancelSeat === "function") {
+        try {
+          await adapter.driver.cancelSeat({ taskId: adm.taskId, workspaceRoot: projectRoot, hostPort });
+        } catch (err) {
+          if (err instanceof HostCallPendingError) throw err;
+        }
+      }
+      const step = reducePhase(ledger, {
+        type: "SEAT_ADMISSION_FAILED",
+        seatId: adm.seatId,
+        reason: check.ok ? adm.reason : check.errors.join("; "),
+      });
+      ledger = step.nextState;
+      await executeReducerEffects({ effects: step.effects, adapter, hostPort, projectRoot });
+    } else {
+      const step = reducePhase(ledger, {
+        type: "SEAT_ADMITTED",
+        effectKey,
+        seatId: adm.seatId,
+        attemptId: ledger.seats[adm.seatId]?.attemptId ?? 1,
+        taskId: adm.taskId,
+        sessionId: adm.sessionId ?? null,
+        threadId: adm.threadId ?? null,
+        deliveryId: adm.deliveryId ?? null,
+        effectiveAuthority: adm.effectiveAuthority ?? null,
+        effectivePlacement: adm.effectivePlacement ?? null,
+      });
+      ledger = step.nextState;
+      await executeReducerEffects({ effects: step.effects, adapter, hostPort, projectRoot });
+
+      // Propagate any correlated pending requests surfaced on admission (e.g. T3 exit-2, R2-16)
+      for (const req of adm.pendingRequests ?? []) {
+        const reqStep = reducePhase(ledger, {
+          type: "HOST_REQUEST_OPENED",
+          seatId: adm.seatId,
+          attemptId: ledger.seats[adm.seatId]?.attemptId ?? 1,
+          taskId: adm.taskId,
+          request: {
+            nativeRequestId: req.requestId ?? req.nativeRequestId ?? `req-${adm.taskId}`,
+            ownerRunId: req.ownerRunId ?? adm.taskId,
+            kind: req.kind ?? "approval",
+            prompt: req.prompt ?? "",
+            permittedResponder: req.permittedResponder ?? "human_only",
+            allowedCoordinatorActions: req.allowedCoordinatorActions ?? [],
+          },
+        });
+        ledger = reqStep.nextState;
+      }
+    }
+  }
+
+  ledger.activeWindowSeatIds = null;
+  ledger.activeWindowEffectKey = null;
+  ledger.launchWindowIndex = (ledger.launchWindowIndex ?? 0) + 1;
+  ledgerStore.saveAtomic(ledger);
+  return { blocked: false, ledger, effectKey };
+}
+
+function persistBlockedPhase({ ledger, ledgerStore, reason }) {
+  for (const seat of Object.values(ledger.seats ?? {})) {
+    if (seat.status === "planned" || seat.status === "queued" || seat.status === "launching") {
+      ledger = reducePhase(ledger, {
+        type: "SEAT_ADMISSION_FAILED",
+        seatId: seat.seatId,
+        reason: reason ?? "phase_blocked",
+      }).nextState;
+    }
+  }
+  ledger.activeWindowSeatIds = null;
+  ledger.activeWindowEffectKey = null;
+  ledgerStore.saveAtomic(ledger);
+  return ledger;
 }
 
 async function advancePhaseExecution({
   repoRoot,
   projectRoot,
   ledgerStore,
-  journal,
   ledger,
   adapter,
   hostPort,
   phaseSpec,
-  env,
 }) {
   const contract = loadOperationsContract(repoRoot);
   const opSpec = Object.hasOwn(contract.operations, phaseSpec.operationId)
     ? contract.operations[phaseSpec.operationId]
     : null;
   if (!opSpec) {
-    return { status: "BLOCKED", code: "GATE_UNSATISFIED", cliExit: 3, runId: ledger.runId, reasons: [`Unknown operationId: ${phaseSpec.operationId}`] };
+    ledger = persistBlockedPhase({ ledger, ledgerStore, reason: "GATE_UNSATISFIED" });
+    return { status: "BLOCKED", code: "GATE_UNSATISFIED", cliExit: 3, runId: ledger.runId, reasons: [`Unknown operationId: ${phaseSpec.operationId}`], ledger };
+  }
+
+  // Contract placement & authority are authoritative — NEVER let phaseSpec weaken them (R2-05 / Opus F6)
+  if (phaseSpec.placement && phaseSpec.placement !== opSpec.placement) {
+    ledger = persistBlockedPhase({ ledger, ledgerStore, reason: "GATE_UNSATISFIED" });
+    return {
+      status: "BLOCKED",
+      code: "GATE_UNSATISFIED",
+      cliExit: 3,
+      runId: ledger.runId,
+      reasons: [`phaseSpec.placement "${phaseSpec.placement}" conflicts with contract "${opSpec.placement}" for ${phaseSpec.operationId}`],
+      ledger,
+    };
+  }
+  if (phaseSpec.requestedAuthority && phaseSpec.requestedAuthority !== opSpec.authority) {
+    ledger = persistBlockedPhase({ ledger, ledgerStore, reason: "GATE_UNSATISFIED" });
+    return {
+      status: "BLOCKED",
+      code: "GATE_UNSATISFIED",
+      cliExit: 3,
+      runId: ledger.runId,
+      reasons: [`phaseSpec.requestedAuthority "${phaseSpec.requestedAuthority}" conflicts with contract "${opSpec.authority}" for ${phaseSpec.operationId}`],
+      ledger,
+    };
   }
 
   const auditRequired = opSpec.authority === "read_only_audited" || Boolean(phaseSpec.auditRequired);
   const independentPlacement = opSpec.placement !== "shared";
   const confinementRequired = opSpec.placement === "independent_confined" || opSpec.placement === "blinded_sanitized";
-  const requestedAuthority = phaseSpec.requestedAuthority ?? opSpec.authority;
+  const requestedAuthority = opSpec.authority;
 
   if (!ledger.launched) {
     const coreEv = {
@@ -80,149 +366,91 @@ async function advancePhaseExecution({
     const evidence = composeEvidence({ core: coreEv, host: hostEv });
     const gate = evaluateOperationGate(contract, phaseSpec.operationId, evidence);
     if (!gate.allowed) {
-      return { status: "BLOCKED", code: gate.code, cliExit: 3, runId: ledger.runId, reasons: gate.reasons, disclosures: gate.disclosures };
+      ledger = persistBlockedPhase({ ledger, ledgerStore, reason: gate.code ?? "GATE_UNSATISFIED" });
+      return { status: "BLOCKED", code: gate.code, cliExit: 3, runId: ledger.runId, reasons: gate.reasons, disclosures: gate.disclosures, ledger };
     }
 
+    // Fail closed BEFORE launching any worker if read_only_audited baseline snapshot fails (R2-06 / Astra #4 / Opus F9)
     if (auditRequired && !ledger.auditBaselinePath) {
       const snapFile = path.join(ledgerStore.runDir, "readonly-baseline.json");
       const snapRes = runReadonlyGuard(repoRoot, "snapshot", projectRoot, snapFile);
-      if (snapRes.ok) {
-        ledger.auditBaselinePath = snapFile;
-        ledgerStore.saveAtomic(ledger);
+      if (!snapRes.ok) {
+        ledger = persistBlockedPhase({ ledger, ledgerStore, reason: "READONLY_AUDIT_UNAVAILABLE" });
+        return {
+          status: "BLOCKED",
+          code: "READONLY_AUDIT_UNAVAILABLE",
+          cliExit: 3,
+          runId: ledger.runId,
+          reasons: [`Pre-launch readonly_guard snapshot failed: ${snapRes.violations.join("; ")}`],
+          ledger,
+        };
       }
+      ledger.auditBaselinePath = snapFile;
+      ledgerStore.saveAtomic(ledger);
     }
 
-    if (typeof adapter.driver.prepareSource === "function" && phaseSpec.sourceExpected) {
+    // Prepare source/workspace when sourceExpected is provided OR driver requires prepared workspace for independent placement (R2-17)
+    const needsPrep =
+      typeof adapter.driver.prepareSource === "function" &&
+      !ledger.preparedSourceDone &&
+      (Boolean(phaseSpec.sourceExpected) || (independentPlacement && adapter.driver.requiresPreparedWorkspace === true));
+    if (needsPrep) {
+      const gitMeta = detectGitBranchAndHead(projectRoot);
       const srcReceipt = await adapter.driver.prepareSource({
         workspaceRoot: projectRoot,
+        branchRef: phaseSpec.sourceExpected?.branchRef ?? phaseSpec.branchRef ?? gitMeta.branchRef,
+        expectedHeadSha: phaseSpec.sourceExpected?.headSha ?? gitMeta.headSha,
         hostPort,
       });
-      const srcCheck = verifySourceReceipt(phaseSpec.sourceExpected, srcReceipt);
-      if (!srcCheck.ok) {
-        return { status: "BLOCKED", code: srcCheck.code, cliExit: 3, runId: ledger.runId, errors: srcCheck.errors };
+      if (srcReceipt?.ok === false) {
+        ledger = persistBlockedPhase({ ledger, ledgerStore, reason: srcReceipt.code ?? "SOURCE_DIGEST_MISMATCH" });
+        return {
+          status: "BLOCKED",
+          code: srcReceipt.code ?? "SOURCE_DIGEST_MISMATCH",
+          cliExit: 3,
+          runId: ledger.runId,
+          reason: srcReceipt.reason ?? "prepareSource failed",
+          ledger,
+        };
       }
+      if (phaseSpec.sourceExpected) {
+        const srcCheck = verifySourceReceipt(phaseSpec.sourceExpected, srcReceipt);
+        if (!srcCheck.ok) {
+          ledger = persistBlockedPhase({ ledger, ledgerStore, reason: srcCheck.code ?? "SOURCE_DIGEST_MISMATCH" });
+          return { status: "BLOCKED", code: srcCheck.code, cliExit: 3, runId: ledger.runId, errors: srcCheck.errors, ledger };
+        }
+      }
+      ledger.preparedWorkspaceId = srcReceipt?.workspaceId ?? null;
+      ledger.preparedWorkspacePath = srcReceipt?.workingDirectory ?? null;
+      ledger.preparedSourceDone = true;
+      ledgerStore.saveAtomic(ledger);
     }
 
-    // Select ONLY the active launch window so overflow seats stay "queued" (C07).
-    // Persist activeWindowSeatIds / activeWindowEffectKey so exit-10 continuations resume the same window (C14).
     const maxWindow = ledger.maxConcurrent ?? phaseSpec.seats?.length ?? 8;
     const windowSeatIds =
       Array.isArray(ledger.activeWindowSeatIds) && ledger.activeWindowSeatIds.length > 0
         ? ledger.activeWindowSeatIds
         : selectNextLaunchWindow(ledger, maxWindow);
-    const windowSeats = (phaseSpec.seats ?? []).filter((s) => windowSeatIds.includes(s.seatId));
 
-    const effectKey =
-      ledger.activeWindowEffectKey ??
-      computeEffectKey({
-        scopeKind: "run",
-        scopeId: ledger.runId,
-        phaseId: phaseSpec.phaseId,
-        effectKind: "launchGroup",
-        seats: windowSeatIds,
-        attemptId: 1,
-        window: 0,
-        ordinal: 0,
-      });
-
+    let lastEffectKey = ledger.activeWindowEffectKey ?? `${ledger.runId}-w0`;
     if (!ledger.groupLaunched) {
-      if (!ledger.activeWindowEffectKey) {
-        const requestDigest = digestRequest({ runId: ledger.runId, phaseId: phaseSpec.phaseId, seatIds: windowSeatIds });
-        ledger = reducePhase(ledger, {
-          type: "GROUP_LAUNCH_INTENT",
-          effectKey,
-          requestDigest,
-          seatIds: windowSeatIds,
-        }).nextState;
-        ledger.activeWindowSeatIds = windowSeatIds;
-        ledger.activeWindowEffectKey = effectKey;
-        ledgerStore.saveAtomic(ledger);
-      }
-
-      if (typeof adapter.driver.openPhase === "function" && !ledger.phaseOpened) {
-        const openRes = await adapter.driver.openPhase({
-          phaseId: phaseSpec.phaseId,
-          idempotencyKey: `${effectKey}-open`,
-          hostPort,
-        });
-        ledger.phaseOpened = true;
-        ledger.batchId = openRes?.batchId ?? null;
-        ledgerStore.saveAtomic(ledger);
-      }
-
-      const launchRes = await adapter.driver.launchGroup({
-        runId: ledger.runId,
-        phaseId: phaseSpec.phaseId,
-        batchId: ledger.batchId ?? undefined,
-        route: ledger.pinnedDomain.route,
-        effectKey,
-        orderedSeats: windowSeats,
-        placement: phaseSpec.placement ?? opSpec.placement,
-        authorization: phaseSpec.authorization ?? null,
-        worktree: phaseSpec.worktree ?? projectRoot,
-        workspaceRoot: projectRoot,
-        runStorageDir: ledgerStore.runDir,
+      const launched = await launchSeatWindow({
+        projectRoot,
+        ledgerStore,
+        ledger,
+        adapter,
         hostPort,
+        phaseSpec,
+        opSpec,
+        windowSeatIds,
+        windowIndex: ledger.launchWindowIndex ?? 0,
+        requestedAuthority,
+        independentPlacement,
+        confinementRequired,
       });
-
-      // Honor driver BLOCKED refusals instead of reporting RUNNING (C15)
-      if (launchRes?.status === "BLOCKED") {
-        return {
-          status: "BLOCKED",
-          code: launchRes.code ?? "HOST_UNAVAILABLE",
-          cliExit: 3,
-          runId: ledger.runId,
-          reason: launchRes.reason,
-        };
-      }
-
-      // Keep any driver-reported queued seats in "queued" state (C07)
-      for (const qId of launchRes?.queuedSeatIds ?? []) {
-        if (ledger.seats[qId] && ledger.seats[qId].status === "launching") {
-          ledger.seats[qId].status = "queued";
-        }
-      }
-
-      for (const adm of launchRes.admissions ?? []) {
-        if (adm.status === "BLOCKED") {
-          ledger = reducePhase(ledger, {
-            type: "SEAT_ADMISSION_FAILED",
-            seatId: adm.seatId,
-            reason: adm.code ?? adm.reason ?? "admission_blocked",
-          }).nextState;
-          continue;
-        }
-        const check = verifyAdmission(
-          {
-            freshSeat: true,
-            authority: requestedAuthority,
-            confinementRequired,
-            independentPlacement,
-            callerRoot: projectRoot,
-          },
-          adm
-        );
-        if (!check.ok || adm.accepted === false || adm.admitted === false) {
-          ledger = reducePhase(ledger, {
-            type: "SEAT_ADMISSION_FAILED",
-            seatId: adm.seatId,
-            reason: check.ok ? adm.reason : check.errors.join("; "),
-          }).nextState;
-        } else {
-          ledger = reducePhase(ledger, {
-            type: "SEAT_ADMITTED",
-            effectKey,
-            seatId: adm.seatId,
-            attemptId: 1,
-            taskId: adm.taskId,
-            sessionId: adm.sessionId ?? null,
-            threadId: adm.threadId ?? null,
-            deliveryId: adm.deliveryId ?? null,
-            effectiveAuthority: adm.effectiveAuthority ?? null,
-            effectivePlacement: adm.effectivePlacement ?? null,
-          }).nextState;
-        }
-      }
+      if (launched.blocked) return launched.result;
+      ledger = launched.ledger;
+      lastEffectKey = launched.effectKey;
       ledger.groupLaunched = true;
       ledgerStore.saveAtomic(ledger);
     }
@@ -233,30 +461,22 @@ async function advancePhaseExecution({
         batchId: ledger.batchId,
         phaseId: phaseSpec.phaseId,
         expectedCount: admittedCount,
-        idempotencyKey: `${effectKey}-seal`,
+        idempotencyKey: `${lastEffectKey}-seal`,
         hostPort,
       });
-      ledger = reducePhase(ledger, {
+      const step = reducePhase(ledger, {
         type: "PHASE_SEALED",
         wakeStatus: sealRes?.wakeStatus ?? "armed",
         deliveryRef: sealRes?.deliveryRef ?? null,
-      }).nextState;
+      });
+      ledger = step.nextState;
       ledgerStore.saveAtomic(ledger);
     }
     ledger.launched = true;
     ledgerStore.saveAtomic(ledger);
   }
 
-  // Execute RUN_AUDIT_GUARD if reducer entered awaiting_audit (C08)
-  if (ledger.phaseStatus === "awaiting_audit" && ledger.auditBaselinePath) {
-    const verify = runReadonlyGuard(repoRoot, "verify", projectRoot, ledger.auditBaselinePath);
-    ledger = reducePhase(ledger, {
-      type: "AUDIT_GUARD_RESULT",
-      clean: verify.ok,
-      violations: verify.violations,
-    }).nextState;
-    ledgerStore.saveAtomic(ledger);
-  }
+  ledger = finalizeAuditIfAwaiting({ repoRoot, projectRoot, ledgerStore, ledger });
 
   if (ledger.phaseStatus === "settled") {
     return {
@@ -288,13 +508,14 @@ export async function startDispatchPhase({
   phaseSpec,
   inProcessMcp = null,
 }) {
+  const absProject = path.resolve(projectRoot);
   const resolved = resolveActiveAde({
     repoRoot,
     explicitAdapter,
     explicitRoute,
     env,
     mcpInventory,
-    projectRoot,
+    projectRoot: absProject,
   });
   if (resolved.status !== "RESOLVED") return resolved;
 
@@ -307,7 +528,6 @@ export async function startDispatchPhase({
   }
 
   const runId = phaseSpec.runId ?? `run-${crypto.randomBytes(6).toString("hex")}`;
-  // Detect real content-addressed bundleRevision when running from an installed bundle (C06)
   const bundleMeta = detectInstalledBundleMeta(repoRoot);
   const pinnedDomain = {
     adapterId: resolved.adapterId,
@@ -319,7 +539,7 @@ export async function startDispatchPhase({
     hostIdentity: `${resolved.adapterId}:${resolved.route}`,
     providerInstance: phaseSpec.providerInstance ?? null,
     keyScope: { scope: "session", tokenRef: null },
-    projectIdentity: projectRoot,
+    projectIdentity: absProject,
     profile: phaseSpec.profile ?? null,
     distributionMode: null,
     roleConfigRef: phaseSpec.roleConfigRef ?? null,
@@ -339,7 +559,7 @@ export async function startDispatchPhase({
       command: "dispatch.start",
       pinnedDomain,
     });
-    ledgerStore = new RunLedgerStore({ stateRoot, dataRoot, projectRoot, runId });
+    ledgerStore = new RunLedgerStore({ stateRoot, dataRoot, projectRoot: absProject, runId });
   } catch (err) {
     return {
       status: err.code === "INVALID_NAME_COMPONENT" ? "REFUSED" : "BLOCKED",
@@ -348,6 +568,16 @@ export async function startDispatchPhase({
       reason: err.message,
     };
   }
+
+  let adapter;
+  try {
+    adapter = await loadAdapter(repoRoot, resolved.adapterId, { requireBundleManifest: Boolean(bundleMeta) });
+  } catch (err) {
+    return { status: "REFUSED", code: err.code ?? "ADAPTER_NOT_FOUND", cliExit: err.code === "USER_EDITED_TARGET" ? 4 : 3, reason: err.message };
+  }
+
+  const effectiveMaxConcurrent =
+    phaseSpec.maxConcurrent ?? adapter.manifest.extensions?.maxConcurrentWindow ?? null;
 
   let ledger =
     ledgerStore.load() ??
@@ -358,7 +588,7 @@ export async function startDispatchPhase({
       joinPolicy: phaseSpec.joinPolicy ?? "all",
       milestoneCount: phaseSpec.milestoneCount ?? null,
       milestoneRatio: phaseSpec.milestoneRatio ?? null,
-      maxConcurrent: phaseSpec.maxConcurrent ?? null,
+      maxConcurrent: effectiveMaxConcurrent,
       auditRequired: opSpec.authority === "read_only_audited" || Boolean(phaseSpec.auditRequired),
       pinnedDomain,
       seats: phaseSpec.seats ?? [],
@@ -366,16 +596,9 @@ export async function startDispatchPhase({
   ledger.phaseSpec = phaseSpec;
   ledgerStore.saveAtomic(ledger);
 
-  let adapter;
-  try {
-    adapter = await loadAdapter(repoRoot, resolved.adapterId);
-  } catch (err) {
-    return { status: "REFUSED", code: err.code ?? "ADAPTER_NOT_FOUND", cliExit: err.code === "USER_EDITED_TARGET" ? 4 : 3, reason: err.message };
-  }
-
   const hostPort = createJournaledHostPort({
     journal,
-    projectRoot,
+    projectRoot: absProject,
     hostProcessEnv: adapter.manifest.hostProcessEnv ?? [],
     sourceEnv: env,
     inProcessMcp,
@@ -384,14 +607,12 @@ export async function startDispatchPhase({
   try {
     return await advancePhaseExecution({
       repoRoot,
-      projectRoot,
+      projectRoot: absProject,
       ledgerStore,
-      journal,
       ledger,
       adapter,
       hostPort,
       phaseSpec,
-      env,
     });
   } catch (err) {
     if (err instanceof HostCallPendingError) {
@@ -407,7 +628,7 @@ export async function startDispatchPhase({
 export function inspectDispatchStatus({ stateRoot = resolveStateRoot(), dataRoot = resolveDataRoot(), projectRoot, runId }) {
   let store;
   try {
-    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot, runId });
+    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot: path.resolve(projectRoot), runId });
   } catch (err) {
     return { status: "REFUSED", code: err.code ?? "INVALID_NAME_COMPONENT", cliExit: 4, reason: err.message };
   }
@@ -439,9 +660,10 @@ export async function resumeDispatchWithPinCheck({
   env = process.env,
   inProcessMcp = null,
 }) {
+  const absProject = path.resolve(projectRoot);
   let store;
   try {
-    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot, runId });
+    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot: absProject, runId });
   } catch (err) {
     return { status: "REFUSED", code: err.code ?? "INVALID_NAME_COMPONENT", cliExit: 4, reason: err.message };
   }
@@ -450,15 +672,29 @@ export async function resumeDispatchWithPinCheck({
     return { status: "BLOCKED", code: "TARGET_NOT_FOUND", cliExit: 4, reason: `Run "${runId}" not found` };
   }
 
-  // Verify pinned bundle still exists on disk before resuming (C06)
-  if (ledger.pinnedDomain?.bundleRoot && !fs.existsSync(ledger.pinnedDomain.bundleRoot)) {
-    return {
-      status: "BLOCKED",
-      code: "BUNDLE_PIN_UNAVAILABLE",
-      cliExit: 3,
-      runId,
-      reason: `Pinned bundle root missing: ${ledger.pinnedDomain.bundleRoot}`,
-    };
+  // Verify pinned bundle integrity AND CLI executable presence before resuming (C06 / R2-11 / Astra #14)
+  if (ledger.pinnedDomain?.bundleRoot) {
+    const bRoot = ledger.pinnedDomain.bundleRoot;
+    const cliBin = path.join(bRoot, "bin", "renacimiento.mjs");
+    if (!fs.existsSync(bRoot) || !fs.existsSync(cliBin)) {
+      return {
+        status: "BLOCKED",
+        code: "BUNDLE_PIN_UNAVAILABLE",
+        cliExit: 3,
+        runId,
+        reason: `Pinned bundle or CLI missing at ${bRoot}`,
+      };
+    }
+    const bCheck = verifyImmutableBundle(bRoot);
+    if (!bCheck.ok) {
+      return {
+        status: "BLOCKED",
+        code: "BUNDLE_PIN_UNAVAILABLE",
+        cliExit: 3,
+        runId,
+        reason: `Pinned bundle integrity failed at ${bRoot}: ${bCheck.reason}`,
+      };
+    }
   }
 
   const pinCheck = validateResumePin({
@@ -476,7 +712,7 @@ export async function resumeDispatchWithPinCheck({
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
   } else if (ledger.launched) {
-    // Advance read probe generation ONLY on a fresh post-launch resume turn (NOT while stepping through an active exit-10 relay, C14)
+    // Advance read probe generation ONLY on a fresh post-launch resume turn (R2-14)
     journal.advanceReadProbeGeneration();
   }
 
@@ -485,28 +721,40 @@ export async function resumeDispatchWithPinCheck({
     return { status: "BLOCKED", code: "BUNDLE_PIN_UNAVAILABLE", cliExit: 3, runId, reason: "Canonical core root unavailable" };
   }
 
-  const adapter = await loadAdapter(effectiveRepoRoot, ledger.pinnedDomain.adapterId);
+  let adapter;
+  try {
+    adapter = await loadAdapter(effectiveRepoRoot, ledger.pinnedDomain.adapterId, {
+      requireBundleManifest: Boolean(ledger.pinnedDomain?.bundleRoot),
+    });
+  } catch (err) {
+    return {
+      status: "BLOCKED",
+      code: err.code === "USER_EDITED_TARGET" ? "BUNDLE_PIN_UNAVAILABLE" : err.code ?? "ADAPTER_NOT_FOUND",
+      cliExit: 3,
+      runId,
+      reason: err.message,
+    };
+  }
+
   const hostPort = createJournaledHostPort({
     journal,
-    projectRoot,
+    projectRoot: absProject,
     hostProcessEnv: adapter.manifest.hostProcessEnv ?? [],
     sourceEnv: env,
     inProcessMcp,
   });
 
-  // If launch phase is still mid-continuation (e.g. MCP exit-10 step), continue advancing it! (C14)
+  // If initial launch phase is still mid-continuation (exit-10 step), continue advancing it (C14)
   if (!ledger.launched && ledger.phaseSpec) {
     try {
       const res = await advancePhaseExecution({
         repoRoot: effectiveRepoRoot,
-        projectRoot,
+        projectRoot: absProject,
         ledgerStore: store,
-        journal,
         ledger,
         adapter,
         hostPort,
         phaseSpec: ledger.phaseSpec,
-        env,
       });
       return { ...res, warnings: pinCheck.warnings };
     } catch (err) {
@@ -520,44 +768,120 @@ export async function resumeDispatchWithPinCheck({
     }
   }
 
-  // Reconcile launched run via driver.reconcile if wake or active resume is called
+  // Reconcile launched run via driver.reconcile (R2-14: map taskId -> seatId & handle reports/requests!)
   if (wakePayload !== null || ledger.phaseStatus === "open" || ledger.phaseStatus === "draining") {
     try {
       if (typeof adapter.driver.reconcile === "function") {
-        const taskIds = Object.values(ledger.seats).map((s) => s.taskId).filter(Boolean);
+        const activeSeats = Object.values(ledger.seats).filter(
+          (s) => s.taskId && (s.status === "running" || s.status === "awaiting_input")
+        );
+        const taskIds = activeSeats.map((s) => s.taskId);
         if (taskIds.length > 0) {
           const events = await adapter.driver.reconcile({ taskIds, hostPort });
           for (const ev of events ?? []) {
-            if (ev.rawOutput && ev.seatId) {
-              const seat = ledger.seats[ev.seatId];
-              const parsed = parseWorkerReport(ev.rawOutput, { seatId: ev.seatId, attemptId: seat?.attemptId });
+            const seat =
+              (ev.seatId ? ledger.seats[ev.seatId] : null) ??
+              Object.values(ledger.seats).find((s) => s.taskId && s.taskId === ev.taskId) ??
+              null;
+            if (!seat) continue;
+
+            let step = null;
+            if (ev.pendingRequest) {
+              step = reducePhase(ledger, {
+                type: "HOST_REQUEST_OPENED",
+                seatId: seat.seatId,
+                attemptId: seat.attemptId,
+                taskId: ev.taskId ?? seat.taskId,
+                request: ev.pendingRequest,
+              });
+            } else if (ev.report && typeof ev.report === "object") {
+              step = reducePhase(ledger, {
+                type: "SEAT_REPORT",
+                seatId: seat.seatId,
+                attemptId: ev.report.attemptId ?? seat.attemptId,
+                taskId: ev.taskId ?? seat.taskId,
+                deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                reportKey: ev.report.reportKey ?? `${seat.seatId}-${seat.attemptId}`,
+                transportStatus: ev.report.transportStatus ?? (ev.report.verdict === "BLOCKED" ? "blocked" : "agreed"),
+                verdict: ev.report.verdict,
+                evidence: ev.report.evidence,
+              });
+            } else if (ev.rawOutput) {
+              const parsed = parseWorkerReport(ev.rawOutput, { seatId: seat.seatId, attemptId: seat.attemptId });
               if (parsed.ok) {
-                ledger = reducePhase(ledger, {
+                step = reducePhase(ledger, {
                   type: "SEAT_REPORT",
-                  seatId: ev.seatId,
+                  seatId: seat.seatId,
                   attemptId: parsed.report.attemptId,
-                  taskId: ev.taskId ?? seat?.taskId,
-                  deliveryId: ev.deliveryId ?? seat?.activeDeliveryId,
-                  reportKey: `${ev.seatId}-${parsed.report.attemptId}`,
+                  taskId: ev.taskId ?? seat.taskId,
+                  deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                  reportKey: `${seat.seatId}-${parsed.report.attemptId}`,
                   transportStatus: parsed.report.verdict === "BLOCKED" ? "blocked" : "agreed",
                   verdict: parsed.report.verdict,
                   evidence: parsed.report.evidence,
-                }).nextState;
+                });
               } else {
-                ledger = reducePhase(ledger, {
+                step = reducePhase(ledger, {
                   type: "SEAT_OBSERVED",
-                  seatId: ev.seatId,
-                  attemptId: seat?.attemptId,
-                  taskId: ev.taskId ?? seat?.taskId,
-                  deliveryId: ev.deliveryId ?? seat?.activeDeliveryId,
-                  nativeStatus: "done",
-                }).nextState;
+                  seatId: seat.seatId,
+                  attemptId: seat.attemptId,
+                  taskId: ev.taskId ?? seat.taskId,
+                  deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+                  nativeStatus: ev.nativeStatus ?? "done",
+                });
               }
             } else {
-              ledger = reducePhase(ledger, ev).nextState;
+              step = reducePhase(ledger, {
+                ...ev,
+                seatId: seat.seatId,
+                attemptId: ev.attemptId ?? seat.attemptId,
+                taskId: ev.taskId ?? seat.taskId,
+                deliveryId: ev.deliveryId ?? seat.activeDeliveryId,
+              });
+            }
+            if (step) {
+              ledger = step.nextState;
+              await executeReducerEffects({ effects: step.effects, adapter, hostPort, projectRoot: absProject });
             }
           }
           store.saveAtomic(ledger);
+        }
+      }
+
+      // Refill queued overflow seats when concurrency slots free up (R2-15 / Astra #9 / Opus F8)
+      if (ledger.phaseStatus === "open" && ledger.phaseSpec) {
+        const activeCount = Object.values(ledger.seats).filter(
+          (s) => s.status === "launching" || s.status === "running" || s.status === "awaiting_input"
+        ).length;
+        const maxConcurrent = ledger.maxConcurrent ?? Object.keys(ledger.seats).length;
+        const openSlots = Math.max(0, maxConcurrent - activeCount);
+        const queuedNext =
+          Array.isArray(ledger.activeWindowSeatIds) && ledger.activeWindowSeatIds.length > 0
+            ? ledger.activeWindowSeatIds
+            : openSlots > 0
+              ? selectNextLaunchWindow(ledger, openSlots)
+              : [];
+        if (queuedNext.length > 0) {
+          const contract = loadOperationsContract(effectiveRepoRoot);
+          const opSpec = contract.operations[ledger.phaseSpec.operationId];
+          if (opSpec) {
+            const launched = await launchSeatWindow({
+              projectRoot: absProject,
+              ledgerStore: store,
+              ledger,
+              adapter,
+              hostPort,
+              phaseSpec: ledger.phaseSpec,
+              opSpec,
+              windowSeatIds: queuedNext,
+              windowIndex: ledger.launchWindowIndex ?? 1,
+              requestedAuthority: opSpec.authority,
+              independentPlacement: opSpec.placement !== "shared",
+              confinementRequired: opSpec.placement === "independent_confined" || opSpec.placement === "blinded_sanitized",
+            });
+            if (launched.blocked) return launched.result;
+            ledger = launched.ledger;
+          }
         }
       }
     } catch (err) {
@@ -567,6 +891,9 @@ export async function resumeDispatchWithPinCheck({
       return { status: "BLOCKED", code: err.code ?? "HOST_UNAVAILABLE", cliExit: 3, runId, reason: err.message };
     }
   }
+
+  // Always run post-quiescence readonly audit when awaiting_audit (R2-06 / Astra #4 / Opus F9)
+  ledger = finalizeAuditIfAwaiting({ repoRoot: effectiveRepoRoot, projectRoot: absProject, ledgerStore: store, ledger });
 
   return {
     status: ledger.phaseStatus === "settled" ? "SETTLED" : "RUNNING",
@@ -584,12 +911,14 @@ export async function cancelDispatchRun({
   dataRoot = resolveDataRoot(),
   projectRoot,
   runId,
+  relayResults = null,
   env = process.env,
   inProcessMcp = null,
 }) {
+  const absProject = path.resolve(projectRoot);
   let store;
   try {
-    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot, runId });
+    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot: absProject, runId });
   } catch (err) {
     return { status: "REFUSED", code: err.code ?? "INVALID_NAME_COMPONENT", cliExit: 4, reason: err.message };
   }
@@ -598,16 +927,43 @@ export async function cancelDispatchRun({
     return { status: "BLOCKED", code: "TARGET_NOT_FOUND", cliExit: 4, reason: `Run "${runId}" not found` };
   }
   const effectiveRoot = ledger.pinnedDomain?.bundleRoot ?? repoRoot;
-  const adapter = await loadAdapter(effectiveRoot, ledger.pinnedDomain.adapterId);
+  const adapter = await loadAdapter(effectiveRoot, ledger.pinnedDomain.adapterId, {
+    requireBundleManifest: Boolean(ledger.pinnedDomain?.bundleRoot),
+  });
   const journal = new HostOperationJournal({ stateRoot, scopeKind: "run", scopeId: runId });
-  const hostPort = createJournaledHostPort({ journal, projectRoot, hostProcessEnv: adapter.manifest.hostProcessEnv ?? [], sourceEnv: env, inProcessMcp });
+  if (relayResults !== null) {
+    const ing = journal.ingestRelayResults(relayResults);
+    if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
+  }
+  const hostPort = createJournaledHostPort({
+    journal,
+    projectRoot: absProject,
+    hostProcessEnv: adapter.manifest.hostProcessEnv ?? [],
+    sourceEnv: env,
+    inProcessMcp,
+  });
 
+  // Require real host cancellation for any running seat with a taskId — NEVER fake success (R2-13 / Astra #5 / Opus F7)
+  const uncancelled = [];
   for (const seat of Object.values(ledger.seats)) {
-    if (seat.taskId && typeof adapter.driver.cancelSeat === "function") {
+    if (seat.status === "cancelled" || seat.status === "settled_pass" || seat.status === "settled_issues" || seat.status === "settled_blocked" || seat.status === "settled_gap" || seat.status === "failed" || seat.status === "dropped") {
+      continue;
+    }
+    if (seat.taskId) {
+      if (typeof adapter.driver.cancelSeat !== "function") {
+        uncancelled.push({ seatId: seat.seatId, taskId: seat.taskId, code: "HOST_CAPABILITY_MISSING", reason: `Adapter "${adapter.id}" does not implement host cancelSeat` });
+        continue;
+      }
       try {
-        await adapter.driver.cancelSeat({ taskId: seat.taskId, hostPort });
+        const res = await adapter.driver.cancelSeat({ taskId: seat.taskId, workspaceRoot: absProject, hostPort });
+        if (res?.ok === false) {
+          uncancelled.push({ seatId: seat.seatId, taskId: seat.taskId, code: res.code ?? "HOST_UNAVAILABLE", reason: res.reason ?? "Host cancellation failed" });
+          continue;
+        }
       } catch (err) {
         if (err instanceof HostCallPendingError) return { ...err.relay, runId };
+        uncancelled.push({ seatId: seat.seatId, taskId: seat.taskId, code: err.code ?? "HOST_UNAVAILABLE", reason: err.message });
+        continue;
       }
     }
     ledger = reducePhase(ledger, {
@@ -620,8 +976,31 @@ export async function cancelDispatchRun({
       reason: "operator_cancelled",
     }).nextState;
   }
+
   store.saveAtomic(ledger);
-  return { status: "CANCELLED", verdict: ledger.overallVerdict, cliExit: 0, runId, ledger };
+
+  if (uncancelled.length > 0) {
+    return {
+      status: "BLOCKED",
+      code: uncancelled[0].code ?? "HOST_CAPABILITY_MISSING",
+      cliExit: 3,
+      runId,
+      reason: `Host cancellation unproven for ${uncancelled.length} seat(s): ${uncancelled.map((u) => `${u.seatId}(${u.reason})`).join("; ")}`,
+      uncancelled,
+      ledger,
+    };
+  }
+
+  // Finalize readonly audit if awaiting_audit after cancellation quiescence (R2-06 / Astra #4)
+  ledger = finalizeAuditIfAwaiting({ repoRoot: effectiveRoot, projectRoot: absProject, ledgerStore: store, ledger });
+
+  return {
+    status: "CANCELLED",
+    verdict: ledger.overallVerdict,
+    cliExit: verdictToCliExit(ledger.overallVerdict),
+    runId,
+    ledger,
+  };
 }
 
 export async function answerDispatchRequest({
@@ -635,12 +1014,25 @@ export async function answerDispatchRequest({
   message = "",
   action = "reply",
   responder = "coordinator",
+  allowHumanResponder = false,
+  relayResults = null,
   env = process.env,
   inProcessMcp = null,
 }) {
+  const absProject = path.resolve(projectRoot);
+  if (responder !== "coordinator" && !allowHumanResponder) {
+    return {
+      status: "BLOCKED",
+      code: "HUMAN_RESPONSE_REQUIRED",
+      cliExit: 12,
+      runId,
+      reason: "Only trusted host reconciliation may assert responder=human (B9)",
+    };
+  }
+
   let store;
   try {
-    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot, runId });
+    store = new RunLedgerStore({ stateRoot, dataRoot, projectRoot: absProject, runId });
   } catch (err) {
     return { status: "REFUSED", code: err.code ?? "INVALID_NAME_COMPONENT", cliExit: 4, reason: err.message };
   }
@@ -659,9 +1051,21 @@ export async function answerDispatchRequest({
     }
   }
   const effectiveRoot = ledger.pinnedDomain?.bundleRoot ?? repoRoot;
-  const adapter = await loadAdapter(effectiveRoot, ledger.pinnedDomain.adapterId);
+  const adapter = await loadAdapter(effectiveRoot, ledger.pinnedDomain.adapterId, {
+    requireBundleManifest: Boolean(ledger.pinnedDomain?.bundleRoot),
+  });
   const journal = new HostOperationJournal({ stateRoot, scopeKind: "run", scopeId: runId });
-  const hostPort = createJournaledHostPort({ journal, projectRoot, hostProcessEnv: adapter.manifest.hostProcessEnv ?? [], sourceEnv: env, inProcessMcp });
+  if (relayResults !== null) {
+    const ing = journal.ingestRelayResults(relayResults);
+    if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
+  }
+  const hostPort = createJournaledHostPort({
+    journal,
+    projectRoot: absProject,
+    hostProcessEnv: adapter.manifest.hostProcessEnv ?? [],
+    sourceEnv: env,
+    inProcessMcp,
+  });
 
   let newDeliveryId = null;
   if (typeof adapter.driver.respondToRequest === "function") {

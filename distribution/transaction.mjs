@@ -47,8 +47,18 @@ export function recoverJournalIfPresent(journalPath) {
     return { recovered: true };
   }
 
-  // Verify EVERY committed dir is unmodified before deleting it during rollback (C03)
-  for (const destDir of j.committed ?? []) {
+  // Candidate dirs that may contain newly-published files: committed + inFlight (covers crash between rename and committed persist, R2-09)
+  const candidateSet = new Set([...(j.committed ?? []), ...(j.inFlight ?? [])]);
+  // Also include any destDir that has an existing backupDir in backups/backupPlan (if crash hit right after stagedDir->destDir!)
+  for (const b of [...(j.backups ?? []), ...(j.backupPlan ?? [])]) {
+    if (b?.backupDir && fs.existsSync(b.backupDir) && b?.destDir && fs.existsSync(b.destDir)) {
+      candidateSet.add(b.destDir);
+    }
+  }
+  const candidates = [...candidateSet];
+
+  // Verify EVERY candidate destDir is unmodified and owned by this install before deleting it during rollback (C03/R2-09)
+  for (const destDir of candidates) {
     if (!fs.existsSync(destDir)) continue;
     const check = inspectTargetSafety(destDir, j.adapterId ?? null, j.prefix ?? "", {
       expectedInstallMode: j.installMode ?? null,
@@ -58,23 +68,55 @@ export function recoverJournalIfPresent(journalPath) {
       return {
         recovered: false,
         code: "USER_EDITED_TARGET",
-        reason: `Refusing recovery rollback because committed entry was edited (${destDir}): ${check.reason}`,
+        reason: `Refusing recovery rollback because published entry was edited (${destDir}): ${check.reason}`,
       };
     }
   }
 
-  for (const destDir of j.committed ?? []) {
-    if (fs.existsSync(destDir)) fs.rmSync(destDir, { recursive: true, force: true });
-  }
-  // Restore backups (including pre-recorded backupPlan entries in case SIGKILL hit mid-rename)
-  const seenBackups = new Set();
+  // Build backup lookup by destDir
+  const backupByDest = new Map();
   for (const b of [...(j.backups ?? []), ...(j.backupPlan ?? [])]) {
-    if (seenBackups.has(b.destDir)) continue;
-    if (fs.existsSync(b.backupDir) && !fs.existsSync(b.destDir)) {
-      fs.renameSync(b.backupDir, b.destDir);
-      seenBackups.add(b.destDir);
+    if (b?.destDir && b?.backupDir && !backupByDest.has(b.destDir)) {
+      backupByDest.set(b.destDir, b.backupDir);
     }
   }
+
+  // Roll back incrementally, persisting journal after each entry so a second crash mid-rollback never deletes a restored backup (R2-09)
+  const remainingCommitted = new Set(j.committed ?? []);
+  const remainingInFlight = new Set(j.inFlight ?? []);
+  for (const destDir of candidates) {
+    const backupDir = backupByDest.get(destDir);
+    if (fs.existsSync(destDir)) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    if (backupDir && fs.existsSync(backupDir)) {
+      fs.renameSync(backupDir, destDir);
+      backupByDest.delete(destDir);
+    }
+    remainingCommitted.delete(destDir);
+    remainingInFlight.delete(destDir);
+    j.committed = [...remainingCommitted];
+    j.inFlight = [...remainingInFlight];
+    j.backups = (j.backups ?? []).filter((b) => b.destDir !== destDir);
+    j.backupPlan = (j.backupPlan ?? []).filter((b) => b.destDir !== destDir);
+    writeFileAtomic(journalPath, JSON.stringify(j, null, 2) + "\n");
+  }
+
+  // Restore any remaining backups whose destDir does not currently exist
+  for (const [destDir, backupDir] of backupByDest.entries()) {
+    if (fs.existsSync(backupDir)) {
+      if (fs.existsSync(destDir)) {
+        // Never silently delete backup when destDir still exists!
+        return {
+          recovered: false,
+          code: "INSTALL_RECOVERY_REQUIRED",
+          reason: `Cannot restore backup ${backupDir} because ${destDir} still exists`,
+        };
+      }
+      fs.renameSync(backupDir, destDir);
+    }
+  }
+
   if (j.stageRoot && fs.existsSync(j.stageRoot)) {
     fs.rmSync(j.stageRoot, { recursive: true, force: true });
   }
@@ -149,6 +191,7 @@ export function runSwapTransaction({
           state: "swapping",
           backupPlan,
           backups: [],
+          inFlight: [],
           committed: [],
         };
         // Persist backupPlan BEFORE any rename so SIGKILL between backup rename and journal write still recovers cleanly!
@@ -166,8 +209,12 @@ export function runSwapTransaction({
               journal.backups.push({ destDir: item.destDir, backupDir });
               writeFileAtomic(jPath, JSON.stringify(journal, null, 2) + "\n");
             }
+            // Persist inFlight BEFORE publishing rename so crash right after rename still recovers old backup (R2-09)
+            journal.inFlight.push(item.destDir);
+            writeFileAtomic(jPath, JSON.stringify(journal, null, 2) + "\n");
             fs.renameSync(item.stagedDir, item.destDir);
             journal.committed.push(item.destDir);
+            journal.inFlight = journal.inFlight.filter((d) => d !== item.destDir);
             writeFileAtomic(jPath, JSON.stringify(journal, null, 2) + "\n");
           }
 

@@ -277,6 +277,20 @@ function applyBudgetToBinding(binding, budget, budgetFixed, advertisedCatalog, w
   const cloned = structuredClone(binding);
   if (cloned.kind !== "explicit") return { ok: true, binding: cloned };
   const peerInfo = advertisedCatalog?.[cloned.target?.peer];
+  if (
+    cloned.model &&
+    peerInfo &&
+    peerInfo.modelPolicy !== "opaque" &&
+    Array.isArray(peerInfo.models) &&
+    peerInfo.models.length > 0 &&
+    !peerInfo.models.includes(cloned.model)
+  ) {
+    return {
+      ok: false,
+      code: "ROLE_OPTION_STALE",
+      error: `Unadvertised model "${cloned.model}" for peer "${cloned.target?.peer}" (allowed: ${peerInfo.models.join(", ")})`,
+    };
+  }
   if (cloned.options?.effort) {
     if (Array.isArray(peerInfo?.effortLadder) && peerInfo.effortLadder.length > 0) {
       if (!peerInfo.effortLadder.includes(cloned.options.effort)) {

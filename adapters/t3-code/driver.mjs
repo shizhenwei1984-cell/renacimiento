@@ -1,16 +1,58 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { resolveSafeHostExecutable } from "../../runtime/host-port.mjs";
 
 const EARLY_THREAD_RE = /Thread\s+([a-zA-Z0-9_-]+)/;
+const WORKTREE_RE = /Worktree\s+(.+)/;
 
-function probeLocalServer(binName, envVar, env = process.env) {
-  const bin = env[envVar] || binName;
-  const res = spawnSync(bin, ["--version"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  if (res.error || res.status !== 0) {
-    return { ok: false, reason: `Local server "${bin}" not reachable or failed --version` };
+function probeServerVisibility({ binName, envVar, expectedServer, targetDir, projectRoot, env = process.env, cwd = process.cwd() }) {
+  const rawBin = env[envVar] || binName;
+  let safeBin;
+  try {
+    safeBin = resolveSafeHostExecutable(rawBin, projectRoot, env, cwd);
+  } catch (err) {
+    const code =
+      err.code === "HOST_EXECUTABLE_UNTRUSTED" || err.code === "HOST_CLI_SHIM_UNSUPPORTED"
+        ? err.code
+        : "SERVER_VISIBILITY_UNPROVEN";
+    return { ok: false, code, reason: err.message };
   }
-  return { ok: true, version: res.stdout.trim() };
+  const probePath = targetDir ? path.resolve(targetDir) : null;
+  if (!probePath) {
+    return { ok: false, code: "SERVER_VISIBILITY_UNPROVEN", reason: "Missing targetDir for server visibility check" };
+  }
+  const res = spawnSync(safeBin, ["skills", "verify", "--path", probePath, "--json"], {
+    env,
+    shell: false,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (res.error || res.status !== 0) {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server visibility probe failed for "${safeBin}" (status=${res.status ?? "err"})`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout.trim());
+  } catch {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server "${safeBin}" did not return structured visibility proof JSON`,
+    };
+  }
+  if (parsed?.server !== expectedServer || parsed?.visible !== true || parsed?.providerReadable !== true) {
+    return {
+      ok: false,
+      code: "SERVER_VISIBILITY_UNPROVEN",
+      reason: `Server "${safeBin}" did not attest ${expectedServer} visibility for ${probePath}`,
+    };
+  }
+  return { ok: true, version: String(parsed.version ?? "unknown"), verifiedPath: parsed.verifiedPath ?? probePath };
 }
 
 export function createDriver({ manifest }) {
@@ -98,10 +140,13 @@ export function createDriver({ manifest }) {
       effectKey,
       orderedSeats = [],
       route = "internal_mcp",
+      placement = "independent_placed",
+      requestedAuthority = null,
       workspaceRoot = process.cwd(),
       hostPort = null,
       t3Bin = "t3",
     }) {
+      const defaultAuth = requestedAuthority ?? (placement === "shared" ? "read_only_audited" : "write_isolated");
       if (!hostPort) {
         return {
           commandCount: orderedSeats.length,
@@ -111,6 +156,8 @@ export function createDriver({ manifest }) {
             admitted: true,
             accepted: true,
             taskId: `t3_run_${effectKey}_${idx + 1}`,
+            workingDirectory: `/tmp/t3-wt-${idx + 1}`,
+            effectiveAuthority: s.authority ?? defaultAuth,
           })),
         };
       }
@@ -125,7 +172,7 @@ export function createDriver({ manifest }) {
             args: {
               clientRequestId: `${effectKey}-${seat.seatId}`,
               goal: seat.goal ?? "",
-              isolation: "worktree",
+              isolation: placement === "shared" ? "shared" : "worktree",
             },
             safety: "keyed",
           });
@@ -135,6 +182,8 @@ export function createDriver({ manifest }) {
             accepted: Boolean(res.taskId),
             taskId: res.taskId ?? null,
             threadId: res.threadId ?? null,
+            workingDirectory: res.workingDirectory ?? res.worktreePath ?? null,
+            effectiveAuthority: res.effectiveAuthority ?? seat.authority ?? defaultAuth,
           });
           continue;
         }
@@ -143,7 +192,7 @@ export function createDriver({ manifest }) {
         const launch = await hostPort.process.run({
           callId: `t3-cli-start-${effectKey}-${seat.seatId}`,
           file: t3Bin,
-          args: ["thread", "start", "--wait", "--isolation", "worktree", "--prompt", seat.goal ?? ""],
+          args: ["thread", "start", "--wait", "--isolation", placement === "shared" ? "shared" : "worktree", "--prompt", seat.goal ?? ""],
           cwd: workspaceRoot,
           safety: "unkeyed",
           earlyReceipt: EARLY_THREAD_RE,
@@ -153,6 +202,8 @@ export function createDriver({ manifest }) {
         const earlyThreadId = earlyMatch ? earlyMatch[1] : null;
         const runMatch = launch.stdout.match(/Run\s+([a-zA-Z0-9_-]+)/);
         const ourRunId = runMatch ? runMatch[1] : null;
+        const wtMatch = launch.stdout.match(WORKTREE_RE);
+        const worktreePath = wtMatch ? wtMatch[1].trim() : null;
 
         if (launch.exitCode === 2) {
           // Exit 2 counts thread-wide pending requests: MUST prove pending request belongs to ourRunId via `t3 thread show --json`!
@@ -203,6 +254,8 @@ export function createDriver({ manifest }) {
             accepted: true,
             taskId: ourRunId,
             threadId: earlyThreadId,
+            workingDirectory: worktreePath,
+            effectiveAuthority: seat.authority ?? defaultAuth,
             pendingRequests: pending,
           });
           continue;
@@ -214,6 +267,8 @@ export function createDriver({ manifest }) {
           accepted: launch.exitCode === 0,
           taskId: ourRunId ?? `t3-run-${seat.seatId}`,
           threadId: earlyThreadId,
+          workingDirectory: worktreePath,
+          effectiveAuthority: seat.authority ?? defaultAuth,
         });
       }
 
@@ -221,23 +276,42 @@ export function createDriver({ manifest }) {
     },
 
     distribution: {
-      async attach({ dataRoot, targetDir, bundleRoot, bundleRevision, env = process.env }) {
-        // Require live local T3 server proof AND worker-visible readability (C13)
-        const srv = probeLocalServer("t3", "T3_SERVER_BIN", env);
+      async preflightAttach({ targetDir, projectRoot = process.cwd(), env = process.env }) {
+        const srv = probeServerVisibility({
+          binName: "t3",
+          envVar: "T3_SERVER_BIN",
+          expectedServer: "t3-code",
+          targetDir,
+          projectRoot,
+          env,
+        });
         if (!srv.ok) {
           return {
             status: "BLOCKED",
-            code: "SERVER_VISIBILITY_UNPROVEN",
+            code: srv.code,
             cliExit: 3,
             reason: `Cannot verify T3 Code server visibility: ${srv.reason}`,
           };
         }
-        if (!targetDir || !fs.existsSync(targetDir)) {
+        return { status: "OK", serverVersion: srv.version, verifiedPath: srv.verifiedPath };
+      },
+
+      async attach({ dataRoot, targetDir, projectRoot = process.cwd(), bundleRoot, bundleRevision, env = process.env }) {
+        // Require safe host executable + real server visibility JSON proof (R2-02)
+        const srv = probeServerVisibility({
+          binName: "t3",
+          envVar: "T3_SERVER_BIN",
+          expectedServer: "t3-code",
+          targetDir,
+          projectRoot,
+          env,
+        });
+        if (!srv.ok) {
           return {
             status: "BLOCKED",
-            code: "SERVER_VISIBILITY_UNPROVEN",
+            code: srv.code,
             cliExit: 3,
-            reason: `T3 Code worker-visible target root not readable: ${targetDir}`,
+            reason: `Cannot verify T3 Code server visibility: ${srv.reason}`,
           };
         }
         const regDir = path.join(dataRoot, "registrations");

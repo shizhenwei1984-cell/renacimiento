@@ -173,11 +173,18 @@ export function verifyGitIgnored(projectRoot, targetDir) {
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     return { ok: true }; // Target is outside git repo
   }
+  const probeBase = rel.replace(/\/$/, "");
+  const probePaths = [
+    `${probeBase}/.renacimiento-ignore-probe`,
+    `${probeBase}/__renacimiento_probe__/entry.txt`,
+  ];
   try {
-    execFileSync("git", ["check-ignore", "-q", `${rel.replace(/\/$/, "")}/SKILL.md`], {
-      cwd: realGitTop,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    for (const pp of probePaths) {
+      execFileSync("git", ["check-ignore", "-q", pp], {
+        cwd: realGitTop,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    }
     return { ok: true };
   } catch {
     return {

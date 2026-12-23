@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 
 import {
   answerDispatchRequest,
@@ -10,7 +11,9 @@ import {
 import { parseMcpInventoryFlag } from "./resolve-ade.mjs";
 
 export async function runDispatchCommand({ repoRoot, subcommand, flags, stdinText }) {
-  const projectRoot = flags.project ?? process.cwd();
+  const projectRoot = path.resolve(flags.project ?? process.cwd());
+  const readResultsFlag = () =>
+    flags.results === "-" ? stdinText : flags.results ? fs.readFileSync(flags.results, "utf8") : null;
 
   if (subcommand === "status") {
     if (!flags.run) {
@@ -24,13 +27,22 @@ export async function runDispatchCommand({ repoRoot, subcommand, flags, stdinTex
     if (!runId) {
       return { status: "ERROR", cliExit: 2, reason: "dispatch cancel requires --run <id>" };
     }
-    return cancelDispatchRun({ repoRoot, projectRoot, runId });
+    return cancelDispatchRun({ repoRoot, projectRoot, runId, relayResults: readResultsFlag() });
   }
 
   if (subcommand === "answer") {
     const runId = flags.run ?? flags.op;
     if (!runId || !flags.seat || !flags.request) {
       return { status: "ERROR", cliExit: 2, reason: "dispatch answer requires --run <id> --seat <seatId> --request <nativeRequestId>" };
+    }
+    if (flags.responder && flags.responder !== "coordinator") {
+      return {
+        status: "BLOCKED",
+        code: "HUMAN_RESPONSE_REQUIRED",
+        cliExit: 12,
+        runId,
+        reason: `CLI dispatch answer cannot assert --responder ${flags.responder}; human_only requests must be reconciled from the host`,
+      };
     }
     return answerDispatchRequest({
       repoRoot,
@@ -40,7 +52,8 @@ export async function runDispatchCommand({ repoRoot, subcommand, flags, stdinTex
       nativeRequestId: flags.request,
       message: flags.message ?? "",
       action: flags.action ?? "reply",
-      responder: flags.responder ?? "coordinator",
+      responder: "coordinator",
+      relayResults: readResultsFlag(),
     });
   }
 
@@ -49,7 +62,7 @@ export async function runDispatchCommand({ repoRoot, subcommand, flags, stdinTex
     if (!runId) {
       return { status: "ERROR", cliExit: 2, reason: "dispatch resume requires --run <id> or --op <id>" };
     }
-    const relayResults = flags.results === "-" ? stdinText : flags.results ? fs.readFileSync(flags.results, "utf8") : null;
+    const relayResults = readResultsFlag();
     const wakePayload = flags.wake === "-" ? stdinText : flags.wake ? fs.readFileSync(flags.wake, "utf8") : null;
     return resumeDispatchWithPinCheck({
       repoRoot,

@@ -491,6 +491,11 @@ export function reducePhase(prevState, event) {
         recordLateObservation(state, event, "report_on_terminal_seat");
         break;
       }
+      // Reject pre-admission reports: a seat MUST be admitted (running/awaiting_input with taskId) before reporting (R2-19)
+      if (seat.status === "planned" || seat.status === "queued" || seat.status === "launching" || !seat.taskId) {
+        recordLateObservation(state, event, "report_before_admission");
+        break;
+      }
       // Strict unified validation: attemptId, native actor/taskId, and current deliveryId (C11)
       if (!validateActorAndAttempt(seat, event, { requireAttempt: true, requireTaskWhenAdmitted: true })) {
         recordLateObservation(state, event, "actor_or_attempt_mismatch");

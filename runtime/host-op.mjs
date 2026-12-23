@@ -134,6 +134,12 @@ export class HostOperationJournal {
             err.code = "JOURNAL_DIVERGED";
             throw err;
           }
+          if (safety === "read" && existing.probeGeneration !== doc.probeGeneration) {
+            existing.probeGeneration = doc.probeGeneration;
+            existing.state = "issued";
+            existing.result = null;
+            writeFileAtomic(this.journalPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+          }
           return existing;
         }
         const entry = {
@@ -176,6 +182,9 @@ export class HostOperationJournal {
         if (!doc || !doc.entries[callId]) throw new Error(`Unknown callId=${callId}`);
         doc.entries[callId].state = "returned";
         doc.entries[callId].result = result;
+        if (doc.entries[callId].safety === "read") {
+          doc.entries[callId].probeGeneration = doc.probeGeneration;
+        }
         writeFileAtomic(this.journalPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
         return doc.entries[callId];
       },
@@ -280,6 +289,9 @@ export class HostOperationJournal {
           if (doc.entries[callId]) {
             doc.entries[callId].state = "returned";
             doc.entries[callId].result = results[callId];
+            if (doc.entries[callId].safety === "read") {
+              doc.entries[callId].probeGeneration = doc.probeGeneration;
+            }
           }
         }
         doc.pendingStep.consumed = true;

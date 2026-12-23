@@ -85,9 +85,12 @@ test("U12-1: Paseo auto-discovered via qualified MCP tool signature, enforces wo
     assert.equal(blockedInst.status, "BLOCKED");
     assert.equal(blockedInst.code, "SERVER_VISIBILITY_UNPROVEN");
 
-    // With reachable local fake Paseo server binary, attachment verifies cleanly without duplicating 59 skills
+    // With reachable local fake Paseo server binary (outside projectRoot), attachment verifies cleanly without duplicating 59 skills
     const prevBin = process.env.PASEO_SERVER_BIN;
-    process.env.PASEO_SERVER_BIN = path.join(REPO_ROOT, "tests", "fakes", "paseo", "fake-paseo.mjs");
+    const hostPaseoBin = path.join(tmp, "paseo-server-bin");
+    fs.copyFileSync(path.join(REPO_ROOT, "tests", "fakes", "paseo", "fake-paseo.mjs"), hostPaseoBin);
+    fs.chmodSync(hostPaseoBin, 0o755);
+    process.env.PASEO_SERVER_BIN = hostPaseoBin;
     try {
       const inst = await installDistribution({
         repoRoot: REPO_ROOT,

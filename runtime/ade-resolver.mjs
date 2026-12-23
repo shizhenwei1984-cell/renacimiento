@@ -319,6 +319,7 @@ export function resolveActiveAde({
         };
       }
       const declaredRoutes = listDeclaredRoutes(entry.manifest);
+      const rules = entry.manifest.detection?.rules ?? [];
       const requestedRoute = explicitRoute ?? raw.route ?? null;
       let route = requestedRoute;
       if (route) {
@@ -328,6 +329,15 @@ export function resolveActiveAde({
             code: "HOST_CAPABILITY_MISSING",
             cliExit: 3,
             reason: `Adapter "${raw.defaultAdapter}" does not declare route "${route}". Declared: ${declaredRoutes.join(", ")}`,
+          };
+        }
+        const matchingRule = rules.find((r) => r.route === route);
+        if (matchingRule && matchingRule.autoBindAllowed === false && !explicitRoute) {
+          return {
+            status: "BLOCKED",
+            code: "HOST_CAPABILITY_MISSING",
+            cliExit: 3,
+            reason: `Route "${route}" on "${raw.defaultAdapter}" is Tier-0-only (autoBindAllowed=false); pass explicit --adapter ${raw.defaultAdapter} --route ${route}`,
           };
         }
       } else if (declaredRoutes.length === 1) {

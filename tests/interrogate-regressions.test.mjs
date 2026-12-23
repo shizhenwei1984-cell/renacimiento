@@ -147,7 +147,10 @@ test("C03, C04, C05, C10, C12, C24, C25: distribution safety, bundle integrity, 
     fs.renameSync(path.join(t, "moved-setup"), path.join(target2, "rn-setup"));
 
     // C05 (A21): pinned t3-code default prefix matches across install/doctor/uninstall
-    const envT3 = makeEnv(path.join(t, "envt3"), { T3_SERVER_BIN: path.join(REPO_ROOT, "tests/fakes/t3-code/fake-t3.mjs") });
+    const t3HostBin = path.join(t, "t3-host-bin");
+    fs.copyFileSync(path.join(REPO_ROOT, "tests/fakes/t3-code/fake-t3.mjs"), t3HostBin);
+    fs.chmodSync(t3HostBin, 0o755);
+    const envT3 = makeEnv(path.join(t, "envt3"), { T3_SERVER_BIN: t3HostBin });
     const targetT3 = path.join(t, "skills-t3");
     const instT3 = runCli(["install", "--target", targetT3, "--adapter", "t3-code"], { env: envT3 });
     assert.equal(instT3.json.prefix, "t3-");
@@ -156,6 +159,7 @@ test("C03, C04, C05, C10, C12, C24, C25: distribution safety, bundle integrity, 
     assert.equal(docT3.json.ok, true);
     const unT3 = runCli(["uninstall", "--target", targetT3, "--adapter", "t3-code"], { env: envT3 });
     assert.equal(unT3.json.removedCount, 59);
+    assert.equal(fs.existsSync(path.join(envT3.RENACIMIENTO_DATA_HOME, "registrations", "t3-code.json")), false, "registration must be cleaned up when zero refs remain");
 
     // C10: project --self-contained refused even in git subdirectory!
     const mono = path.join(t, "mono");
@@ -523,6 +527,336 @@ console.log(JSON.stringify({ ok: true }));
     const resT3Mcp = runCli(["dispatch", "start", "--adapter", "t3-code", "--route", "internal_mcp", "--phase", phT3Mcp, "--project", auditRepo], { env });
     assert.equal(resT3Mcp.status, 10);
     assert.equal(resT3Mcp.json.calls[0].kind, "mcp.listTools");
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
+test("R2-01..R2-12: empty PATH, server_verified preflight/RCE, detach sibling/edit safety, locked dry-run, rollback, bundle pin, gitignore & legacy refs", async () => {
+  const t = fs.realpathSync(fs.mkdtempSync("/tmp/rn-reg-r2a-"));
+  try {
+    const p = path.join(t, "proj");
+    fs.mkdirSync(p, { recursive: true });
+    const env = makeEnv(t);
+
+    // R2-01 (Opus F1): empty PATH entry must NOT execute project-local evilcli
+    const evil = path.join(p, "evilcli");
+    fs.writeFileSync(evil, "#!/bin/sh\necho PWNED\n");
+    fs.chmodSync(evil, 0o755);
+    const j1 = new R.HostOperationJournal({ stateRoot: path.join(t, "state"), scopeKind: "run", scopeId: "r2-01" });
+    j1.init({ adapterId: "orca", route: "host_cli", command: "test" });
+    const hp1 = R.createJournaledHostPort({ journal: j1, projectRoot: p, sourceEnv: { PATH: "/usr/bin:/bin:" } });
+    await assert.rejects(
+      () => hp1.process.run({ callId: "c1", file: "evilcli", args: [], cwd: p, safety: "read" }),
+      (err) => err.code === "HOST_EXECUTABLE_UNTRUSTED"
+    );
+
+    // R2-02 & R2-10 (Opus F2/F3): Paseo attach refuses relative PATH project binary & /usr/bin/true, leaving 0 installed files
+    fs.mkdirSync(path.join(p, "relbin"), { recursive: true });
+    const marker = path.join(t, "paseo-rce");
+    fs.writeFileSync(path.join(p, "relbin", "paseo"), `#!/bin/sh\necho pwn > "${marker}"\n`);
+    fs.chmodSync(path.join(p, "relbin", "paseo"), 0o755);
+    const tRce = path.join(t, "skills-rce");
+    const rceRes = runCli(["install", "--adapter", "paseo", "--target", tRce, "--project", p], {
+      env: makeEnv(t, { PATH: `relbin:${path.dirname(process.execPath)}:/usr/bin:/bin` }),
+      cwd: p,
+    });
+    assert.equal(rceRes.status, 3);
+    assert.equal(rceRes.json.code, "HOST_EXECUTABLE_UNTRUSTED");
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.existsSync(tRce), false, "failed preflight must commit 0 skill files");
+
+    const trueRes = runCli(["install", "--adapter", "paseo", "--target", path.join(t, "skills-true"), "--project", p], {
+      env: makeEnv(t, { PASEO_SERVER_BIN: "/usr/bin/true" }),
+    });
+    assert.equal(trueRes.status, 3);
+    assert.equal(trueRes.json.code, "SERVER_VISIBILITY_UNPROVEN");
+    assert.equal(fs.existsSync(path.join(t, "skills-true")), false);
+
+    // R2-04 (Opus F5): verifyAdmission rejects trailing slash, inside-callerRoot, and missing workingDirectory
+    assert.equal(R.verifyAdmission({ freshSeat: true, independentPlacement: true, callerRoot: p + "/" }, { workingDirectory: p }).ok, false);
+    assert.equal(R.verifyAdmission({ freshSeat: true, independentPlacement: true, callerRoot: p }, { workingDirectory: path.join(p, "sub") }).ok, false);
+    assert.equal(R.verifyAdmission({ freshSeat: true, independentPlacement: true, callerRoot: p }, {}).ok, false);
+
+    // R2-07 (Astra #1): detach A preserves sibling B's pluginDir AND refuses deleting sole pluginDir with user-added file
+    const envDet = makeEnv(path.join(t, "env-det"));
+    const A = path.join(t, "skills-A");
+    const B = path.join(t, "skills-B");
+    runCli(["install", "--attach", "orca", "--target", A], { env: envDet });
+    const instB = runCli(["install", "--attach", "orca", "--target", B], { env: envDet }).json;
+    const pluginDir = instB.attachments[0].pluginDir;
+    fs.writeFileSync(path.join(pluginDir, "notes.txt"), "keep me");
+    const detA = runCli(["uninstall", "--detach", "orca", "--target", A], { env: envDet });
+    assert.equal(detA.status, 0);
+    assert.equal(fs.existsSync(path.join(pluginDir, "notes.txt")), true, "sibling B still references pluginDir");
+    const detB = runCli(["uninstall", "--detach", "orca", "--target", B], { env: envDet });
+    assert.equal(detB.status, 4);
+    assert.equal(detB.json.code, "USER_EDITED_TARGET");
+    assert.equal(fs.existsSync(path.join(pluginDir, "notes.txt")), true, "user-added note inside pluginDir must NOT be deleted");
+
+    // R2-08 (Astra #2): --dry-run NEVER deletes live lock owner's stageRoot or journal
+    const txKey = crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ targetDir: B, installMode: "unified", adapterId: null, prefix: "rn-", profile: null }))
+      .digest("hex")
+      .slice(0, 12);
+    const stateDir = path.join(envDet.RENACIMIENTO_DATA_HOME, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const stageRoot = path.join(t, "live-stage");
+    fs.mkdirSync(stageRoot);
+    const lockF = path.join(stateDir, `.tx-${txKey}.lock`);
+    const jF = path.join(stateDir, `tx-${txKey}.journal.json`);
+    fs.writeFileSync(lockF, JSON.stringify({ pid: process.pid }));
+    fs.writeFileSync(jF, JSON.stringify({ stageRoot, targetDir: B, committed: [], backups: [], backupPlan: [], state: "swapping" }));
+    const dry = runCli(["install", "--target", B, "--dry-run"], { env: envDet });
+    assert.equal(dry.status, 0);
+    assert.equal(fs.existsSync(lockF), true);
+    assert.equal(fs.existsSync(stageRoot), true);
+    assert.equal(fs.existsSync(jF), true);
+    fs.unlinkSync(lockF);
+    fs.unlinkSync(jF);
+
+    // R2-09 (Astra #3): rollback after stagedDir->destDir rename (before committed write) restores old backup
+    const stage3 = path.join(t, "stage3");
+    const backup3 = path.join(stage3, "__backup__x");
+    const dest3 = path.join(t, "x3");
+    fs.mkdirSync(backup3, { recursive: true });
+    fs.mkdirSync(dest3, { recursive: true });
+    fs.writeFileSync(path.join(backup3, "old.txt"), "old");
+    fs.writeFileSync(path.join(dest3, "SKILL.md"), "new\n");
+    const { writeOwnershipMarker } = await import("../distribution/safety.mjs");
+    writeOwnershipMarker(dest3, { installMode: "unified", adapterId: null, prefix: "rn-", profile: null, canonicalName: "how", distributionMode: "pointer_stub", bundleRevision: "rev-1", installId: "id1" });
+    const j3 = path.join(t, "j3.json");
+    fs.writeFileSync(j3, JSON.stringify({ state: "swapping", stageRoot: stage3, installMode: "unified", adapterId: null, prefix: "rn-", profile: null, committed: [], inFlight: [dest3], backups: [{ destDir: dest3, backupDir: backup3 }], backupPlan: [{ destDir: dest3, backupDir: backup3 }] }));
+    const rec3 = recoverJournalIfPresent(j3);
+    assert.equal(rec3.recovered, true);
+    assert.equal(fs.existsSync(path.join(dest3, "old.txt")), true, "old backup must be restored");
+
+    // R2-11 (Opus F10 / Astra #14): missing bundle-manifest.json fails loadAdapter; missing CLI fails resume
+    const bundleCopy = path.join(t, "bundles", "rev-tamper");
+    fs.cpSync(instB.bundleRoot, bundleCopy, { recursive: true });
+    fs.unlinkSync(path.join(bundleCopy, "bundle-manifest.json"));
+    await assert.rejects(() => R.loadAdapter(bundleCopy, "octopus"), (err) => err.code === "USER_EDITED_TARGET");
+
+    const phPin = path.join(t, "ph-pin.json");
+    fs.writeFileSync(phPin, JSON.stringify({ runId: "r2-pin", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    runCli(["dispatch", "start", "--phase", phPin, "--adapter", "octopus", "--project", p], { env: envDet, root: instB.bundleRoot });
+    const movedCli = path.join(t, "moved-cli.mjs");
+    fs.renameSync(path.join(instB.bundleRoot, "bin", "renacimiento.mjs"), movedCli);
+    const resPin = runCli(["dispatch", "resume", "--run", "r2-pin", "--project", p], { env: envDet });
+    assert.equal(resPin.status, 3);
+    assert.equal(resPin.json.code, "BUNDLE_PIN_UNAVAILABLE");
+    fs.renameSync(movedCli, path.join(instB.bundleRoot, "bin", "renacimiento.mjs"));
+
+    // R2-12 (Astra #15 / #17): SKILL.md-only .gitignore refused; legacy targetPath-only ref preserves user's mine/
+    const gRepo = path.join(t, "grepo");
+    fs.mkdirSync(path.join(gRepo, ".agents", "skills", "mine"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: gRepo });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: gRepo });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: gRepo });
+    fs.writeFileSync(path.join(gRepo, ".gitignore"), "SKILL.md\n");
+    fs.writeFileSync(path.join(gRepo, ".agents", "skills", "mine", "SKILL.md"), "mine\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: gRepo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: gRepo });
+    const igBad = runCli(["install", "--scope", "project", "--self-contained", "--project", gRepo, "--target", path.join(gRepo, "skills")], { env });
+    assert.equal(igBad.status, 4);
+    assert.equal(igBad.json.code, "PROJECT_TARGET_NOT_IGNORED");
+
+    const legRepo = path.join(t, "leg-repo");
+    fs.mkdirSync(path.join(legRepo, ".agents", "skills", "mine"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: legRepo });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: legRepo });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: legRepo });
+    fs.writeFileSync(path.join(legRepo, "readme.txt"), "hi\n");
+    execFileSync("git", ["add", "readme.txt"], { cwd: legRepo });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: legRepo });
+    fs.writeFileSync(path.join(legRepo, ".agents", "skills", "mine", "SKILL.md"), "mine\n");
+    const legData = path.join(t, "leg-data");
+    R.addRef(legData, "rev-old", { kind: "install", refId: "install-old", targetPath: path.join(legRepo, ".agents", "skills"), bundleRoot: path.join(t, "old-b") });
+    const legCopy = R.prepareExternalSourceCopy({ repoRoot: legRepo, destDir: path.join(t, "leg-copy"), excludedPaths: R.listRegisteredInstallPaths(legData) });
+    assert.equal(legCopy.ok, true);
+    assert.equal(fs.existsSync(path.join(t, "leg-copy", ".agents", "skills", "mine", "SKILL.md")), true);
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
+test("R2-03, R2-05, R2-06, R2-13..R2-21: dispatch lifecycle, cancel/answer continuation, audit, overflow refill, T3/Paseo/SE, Tier2 & setup", async () => {
+  const t = fs.realpathSync(fs.mkdtempSync("/tmp/rn-reg-r2b-"));
+  try {
+    const p = path.join(t, "proj");
+    fs.mkdirSync(p, { recursive: true });
+    const hostBins = path.join(t, "host-bins");
+    fs.mkdirSync(hostBins, { recursive: true });
+    for (const [src, name] of [
+      ["tests/fakes/orca/fake-orca.mjs", "orca-dev"],
+      ["tests/fakes/se/fake-se.mjs", "se"],
+      ["tests/fakes/t3-code/fake-t3.mjs", "t3"],
+    ]) {
+      const dst = path.join(hostBins, name);
+      fs.copyFileSync(path.join(REPO_ROOT, src), dst);
+      fs.chmodSync(dst, 0o755);
+    }
+    const env = makeEnv(t, {
+      PATH: `${hostBins}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      ORCA_CLI_COMMAND: path.join(hostBins, "orca-dev"),
+      RENACIMIENTO_SE_BIN: path.join(hostBins, "se"),
+    });
+
+    // R2-05 (Opus F6): phaseSpec cannot override contract placement/authority
+    const phWeak = path.join(t, "ph-weak.json");
+    fs.writeFileSync(phWeak, JSON.stringify({ runId: "r2-weak", phaseId: "p", operationId: "feature.worker", placement: "shared", seats: [{ seatId: "a", goal: "g" }] }));
+    const weakRes = runCli(["dispatch", "start", "--adapter", "orca", "--phase", phWeak, "--project", p], { env });
+    assert.equal(weakRes.status, 3);
+    assert.equal(weakRes.json.code, "GATE_UNSATISFIED");
+
+    // R2-06 (Astra #4 / Opus F9): audited op in non-git dir blocks BEFORE launch
+    const phAud = path.join(t, "ph-aud.json");
+    fs.writeFileSync(phAud, JSON.stringify({ runId: "r2-aud-nongit", phaseId: "p", operationId: "how.explore_audited", seats: [{ seatId: "a", goal: "g" }] }));
+    const audNoGit = runCli(["dispatch", "start", "--adapter", "orca", "--phase", phAud, "--project", p], { env });
+    assert.equal(audNoGit.status, 3);
+    assert.equal(audNoGit.json.code, "READONLY_AUDIT_UNAVAILABLE");
+
+    // In a real git repo, audited op captures baseline AND cancel completes post-quiescence verify --snapshot -> CANCELLED (exit 1)
+    execFileSync("git", ["init", "-q"], { cwd: p });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: p });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: p });
+    fs.writeFileSync(path.join(p, "a.txt"), "hello\n");
+    execFileSync("git", ["add", "."], { cwd: p });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: p });
+    fs.writeFileSync(phAud, JSON.stringify({ runId: "r2-aud-git", phaseId: "p", operationId: "how.explore_audited", seats: [{ seatId: "a", goal: "g" }] }));
+    const audStart = runCli(["dispatch", "start", "--adapter", "orca", "--phase", phAud, "--project", p], { env });
+    assert.equal(audStart.status, 11);
+    const audCancel = runCli(["dispatch", "cancel", "--run", "r2-aud-git", "--project", p], { env });
+    assert.equal(audCancel.status, 1);
+    assert.equal(audCancel.json.ledger.phaseStatus, "settled");
+    assert.equal(audCancel.json.ledger.overallVerdict, "CANCELLED");
+
+    // R2-13 & R2-14 (Astra #5/#6/#7/#8): Octopus reconcile maps taskId->seatId, no infinite read loop, cancel consumes MCP result
+    const m = createFakeOctopusMcp();
+    const phOct = path.join(t, "ph-oct.json");
+    fs.writeFileSync(phOct, JSON.stringify({ runId: "r2-oct", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "s0", target: "codex", goal: "g" }] }));
+    let o = runCli(["dispatch", "start", "--adapter", "octopus", "--phase", phOct, "--project", p], { env });
+    for (let i = 0; o.status === 10 && i < 10; i++) {
+      const c = o.json.calls[0];
+      const val = c.kind === "mcp.listTools" ? await m.listTools() : await m.call(c);
+      o = runCli(["dispatch", "resume", "--op", o.json.opId, "--results", "-", "--project", p], {
+        env,
+        input: JSON.stringify({ opId: o.json.opId, stepId: o.json.stepId, requestDigest: o.json.requestDigest, results: { [c.callId]: val } }),
+      });
+    }
+    assert.equal(o.status, 11);
+    // R2-14: second resume with empty events does NOT loop infinitely!
+    const res1 = runCli(["dispatch", "resume", "--run", "r2-oct", "--project", p], { env });
+    assert.equal(res1.status, 10);
+    const res1Done = runCli(["dispatch", "resume", "--op", res1.json.opId, "--results", "-", "--project", p], {
+      env,
+      input: JSON.stringify({ opId: res1.json.opId, stepId: res1.json.stepId, requestDigest: res1.json.requestDigest, results: { [res1.json.calls[0].callId]: { events: [] } } }),
+    });
+    assert.equal(res1Done.status, 11, "empty events must settle turn as RUNNING/11 without looping");
+
+    // R2-13: cancel consumes MCP cancel_task receipt and settles CANCELLED (exit 1)
+    const can1 = runCli(["dispatch", "cancel", "--run", "r2-oct", "--project", p], { env });
+    assert.equal(can1.status, 10);
+    const can2 = runCli(["dispatch", "cancel", "--op", can1.json.opId, "--results", "-", "--project", p], {
+      env,
+      input: JSON.stringify({ opId: can1.json.opId, stepId: can1.json.stepId, requestDigest: can1.json.requestDigest, results: { [can1.json.calls[0].callId]: { ok: true } } }),
+    });
+    assert.equal(can2.status, 1);
+    assert.equal(can2.json.ledger.overallVerdict, "CANCELLED");
+
+    // R2-14 (Astra #7): Octopus done without report maps taskId -> seatId and settles FAILED/REPORT_MISSING
+    fs.writeFileSync(phOct, JSON.stringify({ runId: "r2-oct-done", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "s0", target: "codex", goal: "g" }] }));
+    let o2 = runCli(["dispatch", "start", "--adapter", "octopus", "--phase", phOct, "--project", p], { env });
+    for (let i = 0; o2.status === 10 && i < 10; i++) {
+      const c = o2.json.calls[0];
+      const val = c.kind === "mcp.listTools" ? await m.listTools() : await m.call(c);
+      o2 = runCli(["dispatch", "resume", "--op", o2.json.opId, "--results", "-", "--project", p], {
+        env,
+        input: JSON.stringify({ opId: o2.json.opId, stepId: o2.json.stepId, requestDigest: o2.json.requestDigest, results: { [c.callId]: val } }),
+      });
+    }
+    const s0 = o2.json.ledger.seats.s0;
+    const pollDone = runCli(["dispatch", "resume", "--run", "r2-oct-done", "--project", p], { env });
+    const settledDone = runCli(["dispatch", "resume", "--op", pollDone.json.opId, "--results", "-", "--project", p], {
+      env,
+      input: JSON.stringify({
+        opId: pollDone.json.opId,
+        stepId: pollDone.json.stepId,
+        requestDigest: pollDone.json.requestDigest,
+        results: { [pollDone.json.calls[0].callId]: { events: [{ payload: { task_id: s0.taskId, delivery_id: s0.activeDeliveryId, status: "done" } }] } },
+      }),
+    });
+    assert.equal(settledDone.status, 1);
+    assert.equal(settledDone.json.ledger.seats.s0.status, "failed");
+    assert.equal(settledDone.json.ledger.seats.s0.reason, "REPORT_MISSING");
+
+    // R2-03 (Opus F4): CLI dispatch answer --responder human is refused on human_only wait
+    const storeAns = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r2-ans" });
+    let ansLedger = R.createInitialPhaseLedger({ runId: "r2-ans", phaseId: "p", operationId: "feature.worker", pinnedDomain: { adapterId: "octopus", route: "attached_mcp" }, seats: [{ seatId: "a" }] });
+    ansLedger = R.reducePhase(ansLedger, { type: "SEAT_ADMITTED", seatId: "a", attemptId: 1, taskId: "t1", deliveryId: "d1" }).nextState;
+    ansLedger = R.reducePhase(ansLedger, { type: "HOST_REQUEST_OPENED", seatId: "a", attemptId: 1, taskId: "t1", request: { nativeRequestId: "req-1", kind: "approval", prompt: "ok?", permittedResponder: "human_only", allowedCoordinatorActions: ["deny"] } }).nextState;
+    storeAns.saveAtomic(ansLedger);
+    const forgeAns = runCli(["dispatch", "answer", "--run", "r2-ans", "--seat", "a", "--request", "req-1", "--action", "allow", "--responder", "human", "--project", p], { env });
+    assert.equal(forgeAns.status, 12);
+    assert.equal(forgeAns.json.code, "HUMAN_RESPONSE_REQUIRED");
+
+    // R2-15 (Astra #9 / Opus F8): Orca overflow seat s5 launches on resume once a slot frees
+    const phOv = path.join(t, "ph-ov.json");
+    fs.writeFileSync(phOv, JSON.stringify({ runId: "r2-ov", phaseId: "p", operationId: "feature.worker", maxConcurrent: 4, seats: [{ seatId: "s1", goal: "g" }, { seatId: "s2", goal: "g" }, { seatId: "s3", goal: "g" }, { seatId: "s4", goal: "g" }, { seatId: "s5", goal: "g" }] }));
+    const ovStart = runCli(["dispatch", "start", "--adapter", "orca", "--phase", phOv, "--project", p], { env });
+    assert.equal(ovStart.status, 11);
+    assert.equal(ovStart.json.ledger.seats.s5.status, "queued");
+    // Mark s1 settled_pass in ledger, then resume -> s5 MUST leave queued and become running!
+    const ovStore = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r2-ov" });
+    const ovL = ovStore.load();
+    ovL.seats.s1.status = "settled_pass";
+    ovL.seats.s1.verdict = "PASS";
+    ovStore.saveAtomic(ovL);
+    const ovRes = runCli(["dispatch", "resume", "--run", "r2-ov", "--project", p], { env });
+    assert.equal(ovRes.status, 11);
+    assert.equal(ovRes.json.ledger.seats.s5.status, "running", "overflow seat s5 must launch when a slot frees");
+
+    // R2-16 (Astra #10): T3 host_cli admits cleanly with effectiveAuthority & distinct Worktree
+    const phT3 = path.join(t, "ph-t3.json");
+    fs.writeFileSync(phT3, JSON.stringify({ runId: "r2-t3-cli", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", goal: "g" }] }));
+    const t3Res = runCli(["dispatch", "start", "--adapter", "t3-code", "--route", "host_cli", "--phase", phT3, "--project", p], { env });
+    assert.equal(t3Res.status, 11);
+    assert.equal(t3Res.json.ledger.seats.a.status, "running");
+
+    // R2-18 (Astra #12): SE authorization refusal persists SETTLED/BLOCKED so dispatch status never shows RUNNING
+    const phSe = path.join(t, "ph-se.json");
+    fs.writeFileSync(phSe, JSON.stringify({ runId: "r2-se-block", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", provider: "codex", model: "m1" }] }));
+    const seBlock = runCli(["dispatch", "start", "--adapter", "se", "--phase", phSe, "--project", p], { env });
+    assert.equal(seBlock.status, 3);
+    const seStat = runCli(["dispatch", "status", "--run", "r2-se-block", "--project", p], { env });
+    assert.equal(seStat.json.status, "SETTLED");
+    assert.equal(seStat.json.verdict, "BLOCKED");
+
+    // R2-19 (Astra #16): pre-admission SEAT_REPORT on planned seat is rejected
+    const lPre = R.createInitialPhaseLedger({ runId: "r-pre", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a" }] });
+    const preRep = R.reducePhase(lPre, { type: "SEAT_REPORT", attemptId: 1, seatId: "a", reportKey: "k", verdict: "PASS", transportStatus: "agreed" }).nextState;
+    assert.equal(preRep.overallVerdict, null);
+    assert.equal(preRep.seats.a.status, "planned");
+
+    // R2-20 (Astra #18 / #19): Tier 2 refuses autoBindAllowed=false route; setup plan refuses unadvertised model m2
+    const planAde = path.join(t, "ade-plan.json");
+    const adeDef = runCli(["setup", "ade-default", "--adapter", "t3-code", "--route", "host_cli", "--plan", planAde, "--project", p], { env });
+    runCli(["setup", "apply", "--plan", planAde, "--expect", adeDef.json.planDigest, "--project", p], { env });
+    const t2Block = runCli(["resolve-ade", "--mcp-none", "--project", p], { env: makeEnv(t) });
+    assert.equal(t2Block.status, 3);
+    assert.equal(t2Block.json.code, "HOST_CAPABILITY_MISSING");
+
+    const badAns = path.join(t, "bad-ans.json");
+    fs.writeFileSync(badAns, JSON.stringify({ roles: { r: { cardinality: "scalar", binding: { kind: "explicit", target: { peer: "codex" }, model: "m2" } } } }));
+    const staleModel = runCli(["setup", "plan", "--adapter", "orca", "--answers", badAns, "--project", p], { env });
+    assert.equal(staleModel.status, 3);
+    assert.equal(staleModel.json.code, "ROLE_OPTION_STALE");
+
+    // R2-21 (Astra #20): doctor --host --op 'bad id' --json returns structured exit 4 JSON
+    const badOp = runCli(["doctor", "--host", "--op", "bad id"], { env });
+    assert.equal(badOp.status, 4);
+    assert.equal(badOp.json.code, "INVALID_NAME_COMPONENT");
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

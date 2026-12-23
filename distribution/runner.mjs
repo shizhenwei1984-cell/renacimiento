@@ -14,7 +14,58 @@ import {
   writeOwnershipMarker,
 } from "./safety.mjs";
 import { loadMergedLoaderRoots, selectInstallRoots, verifyGitIgnored } from "./targets.mjs";
-import { listIncompleteJournals, readActiveMap, recoverJournalIfPresent, runSwapTransaction, updateActiveMap } from "./transaction.mjs";
+import { listIncompleteJournals, readActiveMap, runSwapTransaction, updateActiveMap } from "./transaction.mjs";
+
+function snapshotDirHashes(dir) {
+  const out = {};
+  if (!dir || !fs.existsSync(dir)) return out;
+  const walk = (cur, relPrefix = "") => {
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(cur, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        out[rel] = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      } else {
+        out[rel] = "NON_REGULAR";
+      }
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+function verifyDirMatchesInventory(dir, inventory) {
+  if (!inventory || typeof inventory !== "object") {
+    return { ok: false, reason: `Missing recorded file inventory for ${dir}` };
+  }
+  const actual = snapshotDirHashes(dir);
+  const expectedKeys = Object.keys(inventory).sort();
+  const actualKeys = Object.keys(actual).sort();
+  for (const k of actualKeys) {
+    if (!Object.hasOwn(inventory, k)) {
+      return { ok: false, reason: `User-added file inside plugin directory: ${path.join(dir, k)}` };
+    }
+    if (inventory[k] !== actual[k]) {
+      return { ok: false, reason: `User-modified file inside plugin directory: ${path.join(dir, k)}` };
+    }
+  }
+  for (const k of expectedKeys) {
+    if (!Object.hasOwn(actual, k)) {
+      return { ok: false, reason: `Missing plugin file: ${path.join(dir, k)}` };
+    }
+  }
+  return { ok: true };
+}
+
+function deepestExistingAncestor(p) {
+  let cur = path.resolve(p);
+  while (!fs.existsSync(cur) && path.dirname(cur) !== cur) {
+    cur = path.dirname(cur);
+  }
+  return cur;
+}
 
 function makeInstallId({ targetDir, installMode, adapterId, prefix, profile }) {
   return crypto
@@ -119,18 +170,8 @@ export async function installDistribution({
     profile,
   });
 
-  // Recover any interrupted journal for THIS EXACT (target, mode, adapter, prefix, profile) BEFORE preflight (C03)
-  const priorJournalPath = path.join(dataRoot, "state", `tx-${txKey}.journal.json`);
-  const rec = recoverJournalIfPresent(priorJournalPath);
-  if (rec && !rec.recovered) {
-    return {
-      status: rec.code === "USER_EDITED_TARGET" ? "REFUSED" : "RECOVERY_REQUIRED",
-      code: rec.code,
-      cliExit: rec.code === "USER_EDITED_TARGET" ? 4 : 6,
-      reason: rec.reason,
-    };
-  }
-
+  // Never run unlocked recovery before acquiring the tx lock (R2-08 / Astra #2)!
+  // Recovery happens strictly inside runSwapTransaction's withFileLock, and --dry-run NEVER mutates disk.
   const inventory = buildCanonicalInventory(repoRoot, resolvedAdapter);
   const plan = inventory.allSkills.map((skill) => {
     const installedName = `${effectivePrefix}${skill.canonicalName}`;
@@ -141,24 +182,59 @@ export async function installDistribution({
     };
   });
 
+  // Compute attachments early so server_verified / native_plugin preflight runs BEFORE mutating disk (R2-10 / Opus F3)
+  const attachList = [...attach];
+  if (
+    resolvedAdapter &&
+    (resolvedAdapter.manifest.distributionMode === "native_plugin" ||
+      resolvedAdapter.manifest.distributionMode === "server_verified") &&
+    !attachList.includes(resolvedAdapter.id)
+  ) {
+    attachList.push(resolvedAdapter.id);
+  }
+
+  for (const attachId of attachList) {
+    const attAdapter = attachId === resolvedAdapter?.id ? resolvedAdapter : await loadAdapter(repoRoot, attachId);
+    if (typeof attAdapter.driver.distribution?.preflightAttach === "function") {
+      const pre = await attAdapter.driver.distribution.preflightAttach({
+        repoRoot,
+        dataRoot,
+        targetDir: deepestExistingAncestor(destRoot),
+        projectRoot,
+        env: process.env,
+      });
+      if (pre.status === "BLOCKED") {
+        return pre;
+      }
+    }
+  }
+
   // 4. Preflight safety check on ALL planned destinations BEFORE mutating anything
-  for (const item of plan) {
-    const check = inspectTargetSafety(item.destDir, effectiveAdapterId, effectivePrefix, {
-      expectedInstallMode: installMode,
-      expectedProfile: profile,
-    });
-    if (!check.ok) {
-      return {
-        status: "REFUSED",
-        code: check.code,
-        cliExit: 4,
-        reason: check.reason,
-        target: item.destDir,
-      };
+  // (Skip only when an unrecovered journal exists for this exact txKey — locked recovery will restore/refuse it.)
+  const priorJournalExists = fs.existsSync(path.join(dataRoot, "state", `tx-${txKey}.journal.json`));
+  if (!priorJournalExists) {
+    for (const item of plan) {
+      const check = inspectTargetSafety(item.destDir, effectiveAdapterId, effectivePrefix, {
+        expectedInstallMode: installMode,
+        expectedProfile: profile,
+      });
+      if (!check.ok) {
+        return {
+          status: "REFUSED",
+          code: check.code,
+          cliExit: 4,
+          reason: check.reason,
+          target: item.destDir,
+        };
+      }
     }
   }
 
   if (dryRun) {
+    const warnings = [...selectionWarnings];
+    if (priorJournalExists) {
+      warnings.push("INCOMPLETE_JOURNAL_PRESENT");
+    }
     return {
       status: "DRY_RUN",
       cliExit: 0,
@@ -167,7 +243,7 @@ export async function installDistribution({
       prefix: effectivePrefix,
       targetDir: destRoot,
       skillCount: plan.length,
-      warnings: selectionWarnings,
+      warnings,
     };
   }
 
@@ -275,17 +351,7 @@ export async function installDistribution({
     return tx;
   }
 
-  // 8. Process attachments: explicit --attach OR automatic for pinned native_plugin / server_verified installs (C13)
-  const attachList = [...attach];
-  if (
-    resolvedAdapter &&
-    (resolvedAdapter.manifest.distributionMode === "native_plugin" ||
-      resolvedAdapter.manifest.distributionMode === "server_verified") &&
-    !attachList.includes(resolvedAdapter.id)
-  ) {
-    attachList.push(resolvedAdapter.id);
-  }
-
+  // 8. Process attachments (preflight already passed above, R2-10)
   const attachments = [];
   const warnings = [...selectionWarnings];
   for (const attachId of attachList) {
@@ -295,6 +361,7 @@ export async function installDistribution({
         repoRoot,
         dataRoot,
         targetDir: destRoot,
+        projectRoot,
         bundleRoot: bundle.bundleRoot,
         bundleRevision: bundle.bundleRevision,
         env: process.env,
@@ -303,6 +370,7 @@ export async function installDistribution({
         return attRes;
       }
       if (attRes.warnings) warnings.push(...attRes.warnings);
+      const pluginInventory = attRes.pluginDir ? snapshotDirHashes(attRes.pluginDir) : null;
       addRef(dataRoot, bundle.bundleRevision, {
         refId: `attach-${attachId}-${installId}`,
         kind: "attachment",
@@ -310,6 +378,7 @@ export async function installDistribution({
         targetPath: destRoot,
         bundleRoot: bundle.bundleRoot,
         pluginDir: attRes.pluginDir ?? null,
+        pluginInventory,
         registrationFile: attRes.registrationFile ?? null,
       });
       attachments.push({ adapterId: attachId, ...attRes });
@@ -468,7 +537,34 @@ export function uninstallDistribution({
     profile,
   });
 
-  // Detach-only mode: remove ONLY the requested adapter attachment(s), NEVER the 59 skill entries (C05)
+  // Helper to safely remove an attachment ref without deleting sibling-referenced or user-edited pluginDirs (R2-07)
+  const removeAttachmentRefSafe = (ref) => {
+    const remaining = listRefs(dataRoot).filter(
+      (r) => r.kind === "attachment" && !(r.rev === ref.rev && r.refId === ref.refId)
+    );
+    if (ref.pluginDir && fs.existsSync(ref.pluginDir)) {
+      const stillReferenced = remaining.some((r) => r.pluginDir && path.resolve(r.pluginDir) === path.resolve(ref.pluginDir));
+      if (!stillReferenced) {
+        const invCheck = verifyDirMatchesInventory(ref.pluginDir, ref.pluginInventory);
+        if (!invCheck.ok) {
+          return { ok: false, code: "USER_EDITED_TARGET", cliExit: 4, reason: invCheck.reason, target: ref.pluginDir };
+        }
+        fs.rmSync(ref.pluginDir, { recursive: true, force: true });
+      }
+    }
+    if (ref.registrationFile && fs.existsSync(ref.registrationFile)) {
+      const stillReferenced = remaining.some(
+        (r) => r.registrationFile && path.resolve(r.registrationFile) === path.resolve(ref.registrationFile)
+      );
+      if (!stillReferenced) {
+        fs.unlinkSync(ref.registrationFile);
+      }
+    }
+    removeRef(dataRoot, ref.rev, ref.refId);
+    return { ok: true };
+  };
+
+  // Detach-only mode: remove ONLY the requested adapter attachment(s), NEVER the 59 skill entries (C05 / R2-07)
   if (Array.isArray(detach) && detach.length > 0) {
     const detached = [];
     const allRefs = listRefs(dataRoot);
@@ -481,13 +577,10 @@ export function uninstallDistribution({
         continue;
       }
       for (const ref of matching) {
-        if (ref.pluginDir && fs.existsSync(ref.pluginDir)) {
-          fs.rmSync(ref.pluginDir, { recursive: true, force: true });
+        const rm = removeAttachmentRefSafe(ref);
+        if (!rm.ok) {
+          return { status: "REFUSED", ...rm };
         }
-        if (ref.registrationFile && fs.existsSync(ref.registrationFile)) {
-          fs.unlinkSync(ref.registrationFile);
-        }
-        removeRef(dataRoot, ref.rev, ref.refId);
       }
       detached.push({ adapterId: detachId, removedRefs: matching.length });
     }
@@ -536,6 +629,13 @@ export function uninstallDistribution({
 
   for (const rev of bundleRevs) {
     removeRef(dataRoot, rev, `install-${installId}`);
+  }
+  // Clean up matching attachment refs & unreferenced registrations for this target on full uninstall (R2-02/R2-07)
+  const targetAttachRefs = listRefs(dataRoot).filter(
+    (r) => r.kind === "attachment" && r.targetPath === destRoot && (!adapterId || r.adapterId === adapterId)
+  );
+  for (const attRef of targetAttachRefs) {
+    removeAttachmentRefSafe(attRef);
   }
   updateActiveMap(dataRoot, (map) => {
     for (const dir of toRemove) delete map.entries[dir];

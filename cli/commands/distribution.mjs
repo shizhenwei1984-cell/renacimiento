@@ -77,7 +77,18 @@ export async function runDoctorCommand({ repoRoot, flags, stdinText }) {
     let adapterId = flags.adapter ?? null;
     let route = flags.route ?? null;
     const opId = flags.op ?? `doctor-${crypto.randomBytes(6).toString("hex")}`;
-    const journal = new HostOperationJournal({ stateRoot, scopeKind: "op", scopeId: opId });
+    let journal;
+    try {
+      journal = new HostOperationJournal({ stateRoot, scopeKind: "op", scopeId: opId });
+    } catch (err) {
+      return {
+        ok: false,
+        status: "REFUSED",
+        code: err.code ?? "INVALID_NAME_COMPONENT",
+        cliExit: 4,
+        reason: err.message,
+      };
+    }
 
     // If continuing an existing doctor --op, recover pinned adapterId & route from journal (C18)
     const existingJournal = flags.op ? journal.load() : null;

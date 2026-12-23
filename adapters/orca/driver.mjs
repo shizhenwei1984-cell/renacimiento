@@ -185,6 +185,22 @@ export function createDriver({ manifest }) {
       return { commandCount: admissions.length, runId: runObj.runId, groupKey: effectKey, admissions, queuedSeatIds };
     },
 
+    async cancelSeat({ taskId, workspaceRoot = process.cwd(), hostPort = null, orcaBin = null }) {
+      if (!hostPort) return { ok: true, taskId, cancelled: true };
+      const bin = resolveOrcaBin(orcaBin);
+      const res = await hostPort.process.run({
+        callId: `orca-worker-stop-${taskId}`,
+        file: bin,
+        args: ["worker-stop", "--task", taskId, "--json"],
+        cwd: workspaceRoot,
+        safety: "keyed",
+      });
+      if (res.exitCode !== 0) {
+        return { ok: false, taskId, code: "HOST_UNAVAILABLE", reason: `orca worker-stop failed: ${res.stderr}` };
+      }
+      return { ok: true, taskId, cancelled: true };
+    },
+
     async reconcileUncertainEffect({ effectKey, taskId = null, hostPort = null, orcaBin = null, workspaceRoot = process.cwd() }) {
       // Pre-taskId loss (run-create / task-create) is always unverifiable
       if (!taskId || !hostPort) {

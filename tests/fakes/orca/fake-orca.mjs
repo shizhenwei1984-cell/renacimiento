@@ -20,6 +20,12 @@ if (args[0] === "worker-start") {
   process.stdout.write(JSON.stringify({ dispatchId: `orca-disp-${taskId}`, worktreePath: `/tmp/orca-wt-${taskId}` }) + "\n");
   process.exit(0);
 }
+if (args[0] === "worker-stop") {
+  const taskIdx = args.indexOf("--task");
+  const taskId = taskIdx >= 0 ? args[taskIdx + 1] : "t";
+  process.stdout.write(JSON.stringify({ ok: true, taskId, stopped: true }) + "\n");
+  process.exit(0);
+}
 if (args[0] === "dispatch-show") {
   process.stdout.write(JSON.stringify({ dispatches: [] }) + "\n");
   process.exit(0);

@@ -23,14 +23,22 @@ test("E2E-S2-1: full 5-ADE unified install + attachments (orca,paseo,t3-code) + 
   try {
     const targetDir = path.join(tmp, "skills-root");
     const dataDir = path.join(tmp, "data");
+    const fakeBinDir = path.join(tmp, "host-bins");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    const fakePaseo = path.join(fakeBinDir, "paseo");
+    const fakeT3 = path.join(fakeBinDir, "t3");
+    fs.copyFileSync(path.join(REPO_ROOT, "tests", "fakes", "paseo", "fake-paseo.mjs"), fakePaseo);
+    fs.copyFileSync(path.join(REPO_ROOT, "tests", "fakes", "t3-code", "fake-t3.mjs"), fakeT3);
+    fs.chmodSync(fakePaseo, 0o755);
+    fs.chmodSync(fakeT3, 0o755);
     const env = {
       PATH: process.env.PATH,
       HOME: tmp,
       RENACIMIENTO_DATA_HOME: dataDir,
       RENACIMIENTO_STATE_HOME: path.join(tmp, "state"),
       RENACIMIENTO_CONFIG_HOME: path.join(tmp, "config"),
-      PASEO_SERVER_BIN: path.join(REPO_ROOT, "tests", "fakes", "paseo", "fake-paseo.mjs"),
-      T3_SERVER_BIN: path.join(REPO_ROOT, "tests", "fakes", "t3-code", "fake-t3.mjs"),
+      PASEO_SERVER_BIN: fakePaseo,
+      T3_SERVER_BIN: fakeT3,
     };
 
     // 1. Unified install (59 entries, rn- prefix) + attachments for Orca, Paseo, and T3 Code

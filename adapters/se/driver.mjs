@@ -268,8 +268,15 @@ export function createDriver({ adapterDir, manifest }) {
       return { ok: true, seatId, nativeRequestId };
     },
 
-    async cancelSeat({ taskId }) {
-      return { ok: true, taskId, cancelled: true };
+    async cancelSeat({ taskId, hostPort = null }) {
+      if (!hostPort) return { ok: true, taskId, cancelled: true };
+      return {
+        ok: false,
+        supported: false,
+        taskId,
+        code: "HOST_CAPABILITY_MISSING",
+        reason: "SE CLI does not support per-seat cancellation",
+      };
     },
 
     async reconcile({ taskIds = [] }) {

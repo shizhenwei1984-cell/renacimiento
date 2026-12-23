@@ -157,7 +157,23 @@ export function listRegisteredInstallPaths(dataRoot) {
         paths.add(path.resolve(ref.bundleRoot));
       }
     } else if (typeof ref.targetPath === "string" && ref.targetPath) {
-      paths.add(path.resolve(ref.targetPath));
+      // Legacy ref without entryPaths (R2-12): when targetPath exists as a shared skills root,
+      // exclude ONLY owned subdirectories with .renacimiento-owner.json so user siblings are never dropped!
+      const tPath = path.resolve(ref.targetPath);
+      if (fs.existsSync(tPath) && fs.statSync(tPath).isDirectory() && !fs.existsSync(path.join(tPath, ".renacimiento-owner.json"))) {
+        for (const ent of fs.readdirSync(tPath, { withFileTypes: true })) {
+          if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+          const child = path.join(tPath, ent.name);
+          if (fs.existsSync(path.join(child, ".renacimiento-owner.json"))) {
+            paths.add(path.resolve(child));
+          }
+        }
+      } else {
+        paths.add(tPath);
+      }
+      if (typeof ref.bundleRoot === "string" && ref.bundleRoot) {
+        paths.add(path.resolve(ref.bundleRoot));
+      }
     }
   }
   return [...paths].sort();

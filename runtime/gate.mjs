@@ -1,6 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
 
+function canonicalizePath(p) {
+  const abs = path.resolve(p);
+  if (fs.existsSync(abs)) {
+    try {
+      return fs.realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  let cur = abs;
+  const suffix = [];
+  while (!fs.existsSync(cur) && path.dirname(cur) !== cur) {
+    suffix.unshift(path.basename(cur));
+    cur = path.dirname(cur);
+  }
+  try {
+    return path.join(fs.realpathSync(cur), ...suffix);
+  } catch {
+    return abs;
+  }
+}
+
+function isSameOrInsideDir(parent, child) {
+  const realParent = canonicalizePath(parent);
+  const realChild = canonicalizePath(child);
+  const rel = path.relative(realParent, realChild);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 export function loadOperationsContract(repoRoot) {
   const filePath = path.join(repoRoot, "contracts", "operations.json");
   const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -208,8 +237,12 @@ export function verifyAdmission(requested, receipt) {
   if (requested.confinementRequired && receipt.isolationEnforced !== true) {
     errors.push("required preventive confinement not attested in receipt (isolationEnforced !== true)");
   }
-  if (requested.independentPlacement && requested.callerRoot && receipt.workingDirectory === requested.callerRoot) {
-    errors.push(`independent placement landed on callerRoot (${requested.callerRoot})`);
+  if (requested.independentPlacement && requested.callerRoot) {
+    if (typeof receipt.workingDirectory !== "string" || !receipt.workingDirectory.trim()) {
+      errors.push("independent placement requires a verified non-empty workingDirectory in receipt");
+    } else if (isSameOrInsideDir(requested.callerRoot, receipt.workingDirectory)) {
+      errors.push(`independent placement landed on or inside callerRoot (${requested.callerRoot} vs ${receipt.workingDirectory})`);
+    }
   }
   if (requested.model && receipt.effectiveModel && receipt.effectiveModel !== requested.model) {
     errors.push(`model mismatch: requested ${requested.model}, got ${receipt.effectiveModel}`);
