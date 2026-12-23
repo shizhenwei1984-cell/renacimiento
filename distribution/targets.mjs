@@ -182,6 +182,8 @@ export function verifyGitIgnored(projectRoot, targetDir) {
     `${probeBase}/rn-probe/.renacimiento-owner.json`,
     `${probeBase}/adapters/octopus/driver.mjs`,
     `${probeBase}/LICENSE`,
+    `${probeBase}/bundles/rev-probe/LICENSE`,
+    `${probeBase}/bundles/rev-probe/adapters/octopus/driver.mjs`,
     `${probeBase}/__renacimiento_probe__/probe.bin`,
   ];
   try {

@@ -23,19 +23,25 @@ function snapshotDirHashes(dir, onlyRelPaths = null) {
     for (const rel of [...onlyRelPaths].sort()) {
       const full = path.join(dir, rel);
       if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        out[rel] = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        const st = fs.statSync(full);
+        const sha = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        out[rel] = `file:${(st.mode & 0o777).toString(8)}:${sha}`;
       }
     }
     return out;
   }
   const walk = (cur, relPrefix = "") => {
-    for (const ent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
       const full = path.join(cur, ent.name);
       const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
+        out[`${rel}/`] = "DIR";
         walk(full, rel);
       } else if (ent.isFile()) {
-        out[rel] = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        const st = fs.statSync(full);
+        const sha = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        out[rel] = `file:${(st.mode & 0o777).toString(8)}:${sha}`;
       } else {
         out[rel] = "NON_REGULAR";
       }
@@ -400,21 +406,24 @@ export async function installDistribution({
         env: process.env,
       });
       if (attRes.status === "BLOCKED") {
-        // Undo/restore any earlier attachments created in this loop (B & C)
+        // Undo/restore any earlier attachments created in this loop (B, C, Astra-R4 #1 & #4)
         for (const op of [...createdAttachOps].reverse()) {
           if (op.priorSameRef) {
             addRef(dataRoot, op.priorSameRef.rev, op.priorSameRef);
           } else {
             removeRef(dataRoot, op.ref.rev, op.ref.refId);
             const remainingNow = listRefs(dataRoot).filter((r) => r.kind === "attachment");
-            if (op.ref.registrationFile) {
-              if (op.priorRegContent !== null) {
-                fs.writeFileSync(op.ref.registrationFile, op.priorRegContent, "utf8");
-              } else if (
-                fs.existsSync(op.ref.registrationFile) &&
-                !remainingNow.some((r) => r.registrationFile && path.resolve(r.registrationFile) === path.resolve(op.ref.registrationFile))
-              ) {
-                fs.unlinkSync(op.ref.registrationFile);
+            if (op.ref.registrationFile && fs.existsSync(op.ref.registrationFile)) {
+              const curRegSha = crypto.createHash("sha256").update(fs.readFileSync(op.ref.registrationFile)).digest("hex");
+              // Only modify/unlink registrationFile if it STILL matches the exact bytes written by this install attempt (Astra-R4 #1)
+              if (curRegSha === op.writtenRegSha256) {
+                if (op.priorRegContent !== null) {
+                  fs.writeFileSync(op.ref.registrationFile, op.priorRegContent, "utf8");
+                } else if (
+                  !remainingNow.some((r) => r.registrationFile && path.resolve(r.registrationFile) === path.resolve(op.ref.registrationFile))
+                ) {
+                  fs.unlinkSync(op.ref.registrationFile);
+                }
               }
             }
             if (
@@ -430,9 +439,10 @@ export async function installDistribution({
             }
           }
         }
-        // Roll back newly committed entries on fresh install ONLY if each entry is still unedited/owned (A)
+        // Roll back newly committed entries on fresh install ONLY if each entry is still unedited/owned; drop refs/activeMap for removed entries (A, Astra-R4 #3)
         if (priorRefs.length === 0) {
           const preservedEdited = [];
+          const removedDirs = [];
           for (const item of plan) {
             if (!fs.existsSync(item.destDir)) continue;
             const safe = inspectTargetSafety(item.destDir, effectiveAdapterId, effectivePrefix, {
@@ -444,13 +454,14 @@ export async function installDistribution({
               continue;
             }
             fs.rmSync(item.destDir, { recursive: true, force: true });
+            removedDirs.push(item.destDir);
           }
+          updateActiveMap(dataRoot, (map) => {
+            for (const dir of removedDirs) delete map.entries[dir];
+            return map;
+          });
           if (preservedEdited.length === 0) {
             removeRef(dataRoot, bundle.bundleRevision, `install-${installId}`);
-            updateActiveMap(dataRoot, (map) => {
-              for (const item of plan) delete map.entries[item.destDir];
-              return map;
-            });
             if (!destRootExistedBefore && fs.existsSync(destRoot)) {
               try {
                 if (fs.readdirSync(destRoot).length === 0) fs.rmdirSync(destRoot);
@@ -459,6 +470,19 @@ export async function installDistribution({
               }
             }
           } else {
+            // Narrow install ref to ONLY the surviving preserved entries so removed paths never hide user files in source copy (Astra-R4 #3)
+            addRef(dataRoot, bundle.bundleRevision, {
+              refId: `install-${installId}`,
+              kind: "install",
+              installMode,
+              adapterId: effectiveAdapterId,
+              prefix: effectivePrefix,
+              profile,
+              targetPath: destRoot,
+              entryPaths: preservedEdited.map((e) => e.target),
+              expectedCount: preservedEdited.length,
+              bundleRoot: bundle.bundleRoot,
+            });
             return {
               ...attRes,
               preservedEdited,
@@ -469,6 +493,10 @@ export async function installDistribution({
         return attRes;
       }
       if (attRes.warnings) warnings.push(...attRes.warnings);
+      const writtenRegSha256 =
+        attRes.registrationFile && fs.existsSync(attRes.registrationFile)
+          ? crypto.createHash("sha256").update(fs.readFileSync(attRes.registrationFile)).digest("hex")
+          : null;
       // Record ONLY files owned/written by attach() so pre-existing user files are NEVER adopted (R2-07)
       const pluginInventory = attRes.pluginDir
         ? snapshotDirHashes(attRes.pluginDir, Array.isArray(attRes.ownedFiles) ? attRes.ownedFiles : null)
@@ -484,7 +512,7 @@ export async function installDistribution({
         pluginInventory,
         registrationFile: attRes.registrationFile ?? null,
       });
-      createdAttachOps.push({ ref: attRefRec, priorSameRef, priorRegContent, pluginExistedBefore });
+      createdAttachOps.push({ ref: attRefRec, priorSameRef, priorRegContent, writtenRegSha256, pluginExistedBefore });
       attachments.push({ adapterId: attachId, ...attRes });
     }
   }

@@ -228,14 +228,14 @@ export function createDriver({ manifest }) {
       return { commandCount: orderedSeats.length, groupKey: effectKey, admissions };
     },
 
-    async sealPhase({ batchId, expectedCount, idempotencyKey, hostPort = null }) {
+    async sealPhase({ batchId, expectedCount, idempotencyKey, attempt = 1, hostPort = null }) {
       if (!hostPort) {
         const batch = batches.get(batchId);
         if (batch) batch.sealed = true;
-        return { batchId, state: "sealed", wakeStatus: "armed" };
+        return { ok: true, batchId, state: "sealed", wakeStatus: "armed" };
       }
       const res = await hostPort.mcp.call({
-        callId: `oct-seal-${batchId}`,
+        callId: `oct-seal-${batchId}-${attempt}`,
         server: "octopus-collab",
         tool: "batch_seal",
         args: {
@@ -245,13 +245,19 @@ export function createDriver({ manifest }) {
         },
         safety: "keyed",
       });
-      if (res?.ok === false || (res?.state && res.state !== "sealed" && res.state !== "settled")) {
+      // Require affirmative sealed/settled proof; reject error envelopes (isError:true) and missing/empty state (Astra-R4 #6)
+      if (
+        !res ||
+        res.ok === false ||
+        res.isError === true ||
+        (res.state !== "sealed" && res.state !== "settled")
+      ) {
         return {
           ok: false,
           batchId,
           state: res?.state ?? "open",
           code: res?.code ?? "HOST_UNAVAILABLE",
-          reason: res?.reason ?? `batch_seal rejected (state=${res?.state ?? "unknown"})`,
+          reason: res?.reason ?? `batch_seal did not confirm sealed/settled (state=${JSON.stringify(res?.state ?? null)})`,
         };
       }
       const wakeStatus =

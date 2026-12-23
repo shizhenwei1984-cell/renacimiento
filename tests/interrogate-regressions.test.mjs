@@ -1155,14 +1155,15 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     assert.equal(resA.status, 3);
     assert.equal(fs.existsSync(path.join(targetA, "rn-how", "user.txt")), true, "concurrent user edit must survive attach rollback");
 
-    // B: failed reinstall restores prior Orca attachment ref
+    // B: failed reinstall (passing preflight, failing post-swap attach) restores prior Orca attachment ref
     const envB = makeEnv(path.join(t, "env-B"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
     const tB1 = path.join(t, "B1");
     const tB2 = path.join(t, "B2");
+    const failCountFile = path.join(t, "paseo-b-calls");
     const failSecond = path.join(bin, "paseo-fail2");
     fs.writeFileSync(
       failSecond,
-      `#!/bin/sh\nif [ -d "$4/rn-how" ]; then exit 1; fi\nexec "${path.join(bin, "paseo")}" "$@"\n`,
+      `#!/bin/sh\nif [ -f "${failCountFile}" ]; then exit 1; fi\ntouch "${failCountFile}"\nexec "${path.join(bin, "paseo")}" "$@"\n`,
       { mode: 0o755 }
     );
     const rB1 = runCli(["install", "--target", tB1, "--attach", "orca", "--project", p], { env: envB });
@@ -1291,6 +1292,113 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     assert.equal(sealCounts.length, 2);
     assert.equal(sealCounts[0].expectedCount, 2);
     assert.equal(sealCounts[1].expectedCount, 1, "overflow batch containing only seat c must seal with expected_count=1, NOT 2");
+
+    // R4-final: Astra #1 (concurrent edit to registrations/paseo.json), #3 (partial rollback narrows refs/activeMap), #4 (plugin mode/empty dir), #6 (isError seal), #7 (!.renacimiento/bundles/), Opus R4-1 (duplicate unkeyed answer -> UNCERTAIN_LAUNCH), Opus R4-2 (transient seal refusal retryable)
+    // Astra #1: concurrent edit to registrations/paseo.json preserved on rollback
+    const envR41 = makeEnv(path.join(t, "env-r41"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const t3EditReg = path.join(bin, "t3-edit-reg");
+    const regP41 = path.join(envR41.RENACIMIENTO_DATA_HOME, "registrations", "paseo.json");
+    fs.writeFileSync(
+      t3EditReg,
+      `#!/bin/sh\nif [ -d "$4/rn-how" ]; then echo '{"edited":true}' > "${regP41}"; exit 1; fi\nexec "${path.join(bin, "t3")}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const r41 = runCli(["install", "--target", path.join(t, "T41"), "--attach", "orca,paseo,t3-code", "--project", p], {
+      env: { ...envR41, PASEO_SERVER_BIN: path.join(bin, "paseo"), T3_SERVER_BIN: t3EditReg },
+    });
+    assert.equal(r41.status, 3);
+    assert.equal(JSON.parse(fs.readFileSync(regP41, "utf8")).edited, true, "concurrent edit to registrationFile must NOT be unlinked");
+
+    // Astra #4: chmod 600 + empty userdir inside pluginDir prevents rollback deletion
+    const envR44 = makeEnv(path.join(t, "env-r44"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const pModBin = path.join(bin, "paseo-mod-plugin");
+    fs.writeFileSync(
+      pModBin,
+      `#!/bin/sh\nif [ -d "$4/rn-how" ]; then for d in "${envR44.RENACIMIENTO_DATA_HOME}"/plugins/orca/*; do chmod 600 "$d/main.mjs"; mkdir -p "$d/userdir"; done; exit 1; fi\nexec "${path.join(bin, "paseo")}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const r44 = runCli(["install", "--target", path.join(t, "T44"), "--attach", "orca,paseo", "--project", p], {
+      env: { ...envR44, PASEO_SERVER_BIN: pModBin },
+    });
+    assert.equal(r44.status, 3);
+    const pluginDirs44 = fs.readdirSync(path.join(envR44.RENACIMIENTO_DATA_HOME, "plugins", "orca"));
+    assert.equal(pluginDirs44.length, 1, "modified plugin mode/userdir must survive attach rollback");
+
+    // Astra #3: partial rollback with preservedEdited narrows install ref so removed rn-architect path does not hide user files
+    const g43 = path.join(t, "g43");
+    fs.mkdirSync(g43, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: g43 });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: g43 });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: g43 });
+    fs.writeFileSync(path.join(g43, "a.txt"), "hi\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: g43 });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: g43 });
+    const envR43 = makeEnv(path.join(t, "env-r43"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const t43 = path.join(g43, "skills");
+    assert.equal(
+      runCli(["install", "--target", t43, "--attach", "paseo", "--project", g43], { env: { ...envR43, PASEO_SERVER_BIN: concBin } }).status,
+      3
+    );
+    fs.mkdirSync(path.join(t43, "rn-architect"), { recursive: true });
+    fs.writeFileSync(path.join(t43, "rn-architect", "own.txt"), "keep\n");
+    const copy43 = R.prepareExternalSourceCopy({
+      repoRoot: g43,
+      destDir: path.join(t, "copy43"),
+      excludedPaths: R.listRegisteredInstallPaths(envR43.RENACIMIENTO_DATA_HOME),
+    });
+    assert.equal(copy43.ok, true);
+    assert.equal(fs.existsSync(path.join(t, "copy43", "skills", "rn-architect", "own.txt")), true);
+
+    // Astra #7: .renacimiento/* with !.renacimiento/bundles/ negation is refused
+    const g47 = path.join(t, "g47");
+    fs.mkdirSync(g47, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: g47 });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: g47 });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: g47 });
+    fs.writeFileSync(path.join(g47, ".gitignore"), "skills/\n.renacimiento/*\n!.renacimiento/bundles/\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: g47 });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: g47 });
+    const res47 = runCli(["install", "--scope", "project", "--self-contained", "--target", path.join(g47, "skills"), "--project", g47], { env });
+    assert.equal(res47.status, 4);
+    assert.equal(res47.json.code, "PROJECT_TARGET_NOT_IGNORED");
+
+    // Opus R4-1 / Astra #2: duplicate unkeyed dispatch answer before first receipt returns UNCERTAIN_LAUNCH (3) and first receipt still succeeds!
+    const m41 = createFakeOctopusMcp();
+    const ph41 = path.join(t, "ph41.json");
+    fs.writeFileSync(ph41, JSON.stringify({ runId: "r4-ans-dup", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const r41Oct = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph41]), m41);
+    const sa41 = r41Oct.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r4-ans-dup"]), {
+      events: [{ payload: { task_id: sa41.taskId, delivery_id: sa41.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    const firstAns = cli(["dispatch", "answer", "--run", "r4-ans-dup", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(firstAns.status, 10);
+    const secondAns = cli(["dispatch", "answer", "--run", "r4-ans-dup", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(secondAns.status, 3);
+    assert.equal(secondAns.json.code, "UNCERTAIN_LAUNCH");
+    const firstAccepted = relay(firstAns, { ok: true, recorded: true, delivery_id: "d-next" }, ["answer", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(firstAccepted.status, 0);
+
+    // Opus R4-2 / Astra #5 & #6: batch_seal {isError:true} blocks (never marks sealed) AND fresh resume retries seal to success!
+    const m42 = createFakeOctopusMcp();
+    const ph42 = path.join(t, "ph42.json");
+    fs.writeFileSync(ph42, JSON.stringify({ runId: "r4-seal-retry", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    let s42 = cli(["dispatch", "start", "--adapter", "octopus", "--phase", ph42]);
+    while (s42.status === 10 && s42.json.calls[0].tool !== "batch_seal") {
+      const c = s42.json.calls[0];
+      s42 = relay(s42, c.kind === "mcp.listTools" ? await m42.listTools() : await m42.call(c));
+    }
+    assert.equal(s42.json.calls[0].tool, "batch_seal");
+    const errSeal = relay(s42, { isError: true, content: [{ type: "text", text: "seal refused" }] });
+    assert.equal(errSeal.status, 3);
+    assert.equal(errSeal.json.ledger.sealed, false);
+    // Fresh resume MUST emit a retry batch_seal (status 10) and succeed!
+    const retrySealStart = cli(["dispatch", "resume", "--run", "r4-seal-retry"]);
+    assert.equal(retrySealStart.status, 10);
+    assert.equal(retrySealStart.json.calls[0].tool, "batch_seal");
+    const retrySealOk = relay(retrySealStart, await m42.call(retrySealStart.json.calls[0]));
+    assert.equal(retrySealOk.status, 11);
+    assert.equal(retrySealOk.json.ledger.sealed, true);
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

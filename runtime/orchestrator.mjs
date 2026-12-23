@@ -468,14 +468,18 @@ async function advancePhaseExecution({
         typeof ledger.lastBatchExpectedCount === "number"
           ? ledger.lastBatchExpectedCount
           : Object.values(ledger.seats).filter((s) => s.status === "running" || s.status === "awaiting_input").length;
+      const sealAttempt = ledger.sealAttempt ?? 1;
       const sealRes = await adapter.driver.sealPhase({
         batchId: ledger.batchId,
         phaseId: phaseSpec.phaseId,
         expectedCount,
         idempotencyKey: `${lastEffectKey}-seal`,
+        attempt: sealAttempt,
         hostPort,
       });
       if (sealRes?.ok === false) {
+        ledger.lastSealRefusedAttempt = sealAttempt;
+        ledgerStore.saveAtomic(ledger);
         return {
           status: "BLOCKED",
           code: sealRes.code ?? "HOST_UNAVAILABLE",
@@ -485,6 +489,7 @@ async function advancePhaseExecution({
           ledger,
         };
       }
+      ledger.lastSealRefusedAttempt = null;
       const step = reducePhase(ledger, {
         type: "PHASE_SEALED",
         wakeStatus: sealRes?.wakeStatus ?? "armed",
@@ -732,9 +737,16 @@ export async function resumeDispatchWithPinCheck({
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
-  } else if (ledger.launched) {
-    // Advance read probe generation ONLY on a fresh post-launch resume turn (R2-14)
-    journal.advanceReadProbeGeneration();
+  } else {
+    if (ledger.launched) {
+      // Advance read probe generation ONLY on a fresh post-launch resume turn (R2-14)
+      journal.advanceReadProbeGeneration();
+    }
+    // Only bump sealAttempt on a fresh resume AFTER a confirmed prior seal refusal (Opus R4-2 / Astra #5)
+    if (ledger.lastSealRefusedAttempt && ledger.lastSealRefusedAttempt === (ledger.sealAttempt ?? 1)) {
+      ledger.sealAttempt = (ledger.sealAttempt ?? 1) + 1;
+      store.saveAtomic(ledger);
+    }
   }
 
   const effectiveRepoRoot = ledger.pinnedDomain?.bundleRoot ?? repoRoot ?? ledger.pinnedDomain?.canonicalCoreRoot;
@@ -926,14 +938,18 @@ export async function resumeDispatchWithPinCheck({
             typeof ledger.pendingOverflowSeal === "object" && typeof ledger.pendingOverflowSeal.expectedCount === "number"
               ? ledger.pendingOverflowSeal.expectedCount
               : 1;
+          const sealAttempt = ledger.sealAttempt ?? 1;
           const sealRes = await adapter.driver.sealPhase({
             batchId: ledger.batchId,
             phaseId: ledger.phaseSpec.phaseId,
             expectedCount,
             idempotencyKey: `${sealEffectKey}-seal`,
+            attempt: sealAttempt,
             hostPort,
           });
           if (sealRes?.ok === false) {
+            ledger.lastSealRefusedAttempt = sealAttempt;
+            store.saveAtomic(ledger);
             return {
               status: "BLOCKED",
               code: sealRes.code ?? "HOST_UNAVAILABLE",
@@ -943,6 +959,7 @@ export async function resumeDispatchWithPinCheck({
               ledger,
             };
           }
+          ledger.lastSealRefusedAttempt = null;
           ledger = reducePhase(ledger, {
             type: "PHASE_SEALED",
             wakeStatus: sealRes?.wakeStatus ?? "armed",
@@ -991,15 +1008,20 @@ export async function resumeDispatchWithPinCheck({
               ledger = launched.ledger;
               if (typeof adapter.driver.sealPhase === "function" && !ledger.sealed) {
                 ledger.pendingOverflowSeal = { effectKey: launched.effectKey, expectedCount: launched.admittedInWindow };
+                ledger.sealAttempt = 1;
+                ledger.lastSealRefusedAttempt = null;
                 store.saveAtomic(ledger);
                 const sealRes = await adapter.driver.sealPhase({
                   batchId: ledger.batchId,
                   phaseId: ledger.phaseSpec.phaseId,
                   expectedCount: launched.admittedInWindow,
                   idempotencyKey: `${launched.effectKey}-seal`,
+                  attempt: ledger.sealAttempt,
                   hostPort,
                 });
                 if (sealRes?.ok === false) {
+                  ledger.lastSealRefusedAttempt = ledger.sealAttempt;
+                  store.saveAtomic(ledger);
                   return {
                     status: "BLOCKED",
                     code: sealRes.code ?? "HOST_UNAVAILABLE",
@@ -1009,6 +1031,7 @@ export async function resumeDispatchWithPinCheck({
                     ledger,
                   };
                 }
+                ledger.lastSealRefusedAttempt = null;
                 ledger = reducePhase(ledger, {
                   type: "PHASE_SEALED",
                   wakeStatus: sealRes?.wakeStatus ?? "armed",
@@ -1197,15 +1220,24 @@ export async function answerDispatchRequest({
     requireBundleManifest: Boolean(ledger.pinnedDomain?.bundleRoot),
   });
   const journal = new HostOperationJournal({ stateRoot, scopeKind: "run", scopeId: runId });
+  const answerAttemptKey = `${seatId}:${nativeRequestId}`;
+  ledger.answerAttempts = ledger.answerAttempts ?? {};
+  ledger.lastAnswerRefused = ledger.lastAnswerRefused ?? {};
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
   } else {
-    // Advance answerAttempt on fresh retry so a confirmed { recorded: false } is NOT replayed forever (H)
-    ledger.answerAttempt = (ledger.answerAttempt ?? 0) + 1;
-    store.saveAtomic(ledger);
+    // ONLY advance answerAttempt after a CONFIRMED non-recording refusal; preserve in-flight unkeyed guard (Opus R4-1 / Astra #2)!
+    const curAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
+    if (ledger.lastAnswerRefused[answerAttemptKey] === curAttempt) {
+      ledger.answerAttempts[answerAttemptKey] = curAttempt + 1;
+      store.saveAtomic(ledger);
+    } else if (!ledger.answerAttempts[answerAttemptKey]) {
+      ledger.answerAttempts[answerAttemptKey] = 1;
+      store.saveAtomic(ledger);
+    }
   }
-  const answerAttempt = ledger.answerAttempt ?? 1;
+  const answerAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
   const hostPort = createJournaledHostPort({
     journal,
     projectRoot: absProject,
@@ -1229,11 +1261,17 @@ export async function answerDispatchRequest({
         hostPort,
       });
       if (resp?.ok === false) {
+        ledger.lastAnswerRefused[answerAttemptKey] = answerAttempt;
+        store.saveAtomic(ledger);
         return { status: "BLOCKED", code: resp.code ?? "HUMAN_RESPONSE_REQUIRED", cliExit: resp.code === "HUMAN_RESPONSE_REQUIRED" ? 12 : 3, runId, reason: resp.reason };
       }
+      ledger.lastAnswerRefused[answerAttemptKey] = null;
       newDeliveryId = resp?.newDeliveryId ?? null;
     } catch (err) {
       if (err instanceof HostCallPendingError) return { ...err.relay, runId };
+      if (err instanceof UncertainLaunchError) {
+        return { status: "BLOCKED", code: "UNCERTAIN_LAUNCH", cliExit: 3, runId, callId: err.callId };
+      }
       return { status: "BLOCKED", code: err.code ?? "HOST_UNAVAILABLE", cliExit: 3, runId, reason: err.message };
     }
   }
