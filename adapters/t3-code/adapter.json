@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 2,
+  "id": "t3-code",
+  "displayName": "T3 Code",
+  "version": "0.2.0",
+  "defaultPrefix": "t3-",
+  "driverEntry": "./driver.mjs",
+  "distributionMode": "server_verified",
+  "allowUserDefaultRoles": true,
+  "setupSkill": "./skills/setup/SKILL.md",
+  "docs": {
+    "dispatch": "./docs/dispatch.md",
+    "roleConfig": "./docs/role-config.md",
+    "runtime": "./docs/runtime.md"
+  },
+  "detection": {
+    "rules": [
+      {
+        "route": "internal_mcp",
+        "tier": "session_mcp",
+        "mcpServer": "t3-code",
+        "mcpRequiredTools": ["delegate_task", "t3_thread_launch"],
+        "autoBindAllowed": true
+      },
+      {
+        "route": "outside_mcp",
+        "tier": "session_mcp",
+        "autoBindAllowed": false
+      },
+      {
+        "route": "host_cli",
+        "tier": "session_env",
+        "autoBindAllowed": false
+      }
+    ]
+  },
+  "hostProcessEnv": ["FAKE_FAULT"],
+  "extensions": {
+    "transport": "t3-mcp-or-cli",
+    "internalKeyScope": "same_provider_session"
+  }
+}
