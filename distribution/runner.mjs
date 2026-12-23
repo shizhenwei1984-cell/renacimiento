@@ -373,13 +373,23 @@ export async function installDistribution({
     return tx;
   }
 
-  // 8. Process attachments (if post-swap attach blocks, roll back fresh install so 0 entries leak, R2-10)
+  // 8. Process attachments (if post-swap attach blocks, safely roll back only unedited new entries & restore/undo attachment state, A/B/C)
   const attachments = [];
-  const createdAttachRefs = [];
+  const createdAttachOps = [];
   const warnings = [...selectionWarnings];
+  const existingAttachRefsBefore = listRefs(dataRoot).filter((r) => r.kind === "attachment");
+
   for (const attachId of attachList) {
     const attAdapter = attachId === resolvedAdapter?.id ? resolvedAdapter : await loadAdapter(repoRoot, attachId);
     if (typeof attAdapter.driver.distribution?.attach === "function") {
+      const priorSameRef = existingAttachRefsBefore.find(
+        (r) => r.rev === bundle.bundleRevision && r.refId === `attach-${attachId}-${installId}`
+      );
+      const regFileCandidate = path.join(dataRoot, "registrations", `${attachId}.json`);
+      const priorRegContent = fs.existsSync(regFileCandidate) ? fs.readFileSync(regFileCandidate, "utf8") : null;
+      const pluginDirCandidate = path.join(dataRoot, "plugins", attachId, bundle.bundleRevision);
+      const pluginExistedBefore = fs.existsSync(pluginDirCandidate);
+
       const attRes = await attAdapter.driver.distribution.attach({
         repoRoot,
         dataRoot,
@@ -390,27 +400,70 @@ export async function installDistribution({
         env: process.env,
       });
       if (attRes.status === "BLOCKED") {
-        // Roll back newly committed entries if this was a fresh install (R2-10)
-        for (const cr of createdAttachRefs) {
-          removeRef(dataRoot, cr.rev, cr.refId);
-        }
-        if (priorRefs.length === 0) {
-          for (const item of plan) {
-            if (fs.existsSync(item.destDir)) {
-              fs.rmSync(item.destDir, { recursive: true, force: true });
+        // Undo/restore any earlier attachments created in this loop (B & C)
+        for (const op of [...createdAttachOps].reverse()) {
+          if (op.priorSameRef) {
+            addRef(dataRoot, op.priorSameRef.rev, op.priorSameRef);
+          } else {
+            removeRef(dataRoot, op.ref.rev, op.ref.refId);
+            const remainingNow = listRefs(dataRoot).filter((r) => r.kind === "attachment");
+            if (op.ref.registrationFile) {
+              if (op.priorRegContent !== null) {
+                fs.writeFileSync(op.ref.registrationFile, op.priorRegContent, "utf8");
+              } else if (
+                fs.existsSync(op.ref.registrationFile) &&
+                !remainingNow.some((r) => r.registrationFile && path.resolve(r.registrationFile) === path.resolve(op.ref.registrationFile))
+              ) {
+                fs.unlinkSync(op.ref.registrationFile);
+              }
+            }
+            if (
+              op.ref.pluginDir &&
+              !op.pluginExistedBefore &&
+              fs.existsSync(op.ref.pluginDir) &&
+              !remainingNow.some((r) => r.pluginDir && path.resolve(r.pluginDir) === path.resolve(op.ref.pluginDir))
+            ) {
+              const invOk = verifyDirMatchesInventory(op.ref.pluginDir, op.ref.pluginInventory);
+              if (invOk.ok) {
+                fs.rmSync(op.ref.pluginDir, { recursive: true, force: true });
+              }
             }
           }
-          removeRef(dataRoot, bundle.bundleRevision, `install-${installId}`);
-          updateActiveMap(dataRoot, (map) => {
-            for (const item of plan) delete map.entries[item.destDir];
-            return map;
-          });
-          if (!destRootExistedBefore && fs.existsSync(destRoot)) {
-            try {
-              if (fs.readdirSync(destRoot).length === 0) fs.rmdirSync(destRoot);
-            } catch {
-              // ignore
+        }
+        // Roll back newly committed entries on fresh install ONLY if each entry is still unedited/owned (A)
+        if (priorRefs.length === 0) {
+          const preservedEdited = [];
+          for (const item of plan) {
+            if (!fs.existsSync(item.destDir)) continue;
+            const safe = inspectTargetSafety(item.destDir, effectiveAdapterId, effectivePrefix, {
+              expectedInstallMode: installMode,
+              expectedProfile: profile,
+            });
+            if (!safe.ok) {
+              preservedEdited.push({ target: item.destDir, code: safe.code, reason: safe.reason });
+              continue;
             }
+            fs.rmSync(item.destDir, { recursive: true, force: true });
+          }
+          if (preservedEdited.length === 0) {
+            removeRef(dataRoot, bundle.bundleRevision, `install-${installId}`);
+            updateActiveMap(dataRoot, (map) => {
+              for (const item of plan) delete map.entries[item.destDir];
+              return map;
+            });
+            if (!destRootExistedBefore && fs.existsSync(destRoot)) {
+              try {
+                if (fs.readdirSync(destRoot).length === 0) fs.rmdirSync(destRoot);
+              } catch {
+                // ignore
+              }
+            }
+          } else {
+            return {
+              ...attRes,
+              preservedEdited,
+              reason: `${attRes.reason}; preserved ${preservedEdited.length} concurrently edited entry(s)`,
+            };
           }
         }
         return attRes;
@@ -431,7 +484,7 @@ export async function installDistribution({
         pluginInventory,
         registrationFile: attRes.registrationFile ?? null,
       });
-      createdAttachRefs.push(attRefRec);
+      createdAttachOps.push({ ref: attRefRec, priorSameRef, priorRegContent, pluginExistedBefore });
       attachments.push({ adapterId: attachId, ...attRes });
     }
   }

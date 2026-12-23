@@ -1124,3 +1124,174 @@ test("R3-01..R3-16: N1-N4, Opus-N2 & all 11 Round-2 partial regressions closed p
     fs.rmSync(t, { recursive: true, force: true });
   }
 });
+
+test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty-seatId, stale wait replay, overflow expected_count, T3 foreign owner, answer retry, selective gitignore", async () => {
+  const t = fs.realpathSync(fs.mkdtempSync("/tmp/rn-reg-r3f-"));
+  try {
+    const p = path.join(t, "p");
+    const bin = path.join(t, "bin");
+    fs.mkdirSync(p, { recursive: true });
+    fs.mkdirSync(bin, { recursive: true });
+    const fake = (id, name = id, edit = (s) => s) => {
+      const src = fs.readFileSync(path.join(REPO_ROOT, "tests/fakes", id, `fake-${name.replace("-dev", "")}.mjs`), "utf8");
+      const dst = path.join(bin, name);
+      fs.writeFileSync(dst, edit(src), { mode: 0o755 });
+      return dst;
+    };
+    fake("paseo");
+    fake("t3-code", "t3");
+    const env = makeEnv(t, { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const cli = (args, input = "", extraEnv = {}) => runCli([...args, "--project", p], { env: { ...env, ...extraEnv }, input });
+
+    // A: concurrent edit during post-swap attach refusal MUST be preserved
+    const targetA = path.join(t, "A-conc");
+    const concBin = path.join(bin, "paseo-conc");
+    fs.writeFileSync(
+      concBin,
+      `#!/bin/sh\nif [ -d "$4/rn-how" ]; then echo mine > "$4/rn-how/user.txt"; exit 1; fi\nexec "${path.join(bin, "paseo")}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const resA = cli(["install", "--target", targetA, "--attach", "paseo"], "", { PASEO_SERVER_BIN: concBin });
+    assert.equal(resA.status, 3);
+    assert.equal(fs.existsSync(path.join(targetA, "rn-how", "user.txt")), true, "concurrent user edit must survive attach rollback");
+
+    // B: failed reinstall restores prior Orca attachment ref
+    const envB = makeEnv(path.join(t, "env-B"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const tB1 = path.join(t, "B1");
+    const tB2 = path.join(t, "B2");
+    const failSecond = path.join(bin, "paseo-fail2");
+    fs.writeFileSync(
+      failSecond,
+      `#!/bin/sh\nif [ -d "$4/rn-how" ]; then exit 1; fi\nexec "${path.join(bin, "paseo")}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const rB1 = runCli(["install", "--target", tB1, "--attach", "orca", "--project", p], { env: envB });
+    const pluginB = rB1.json.attachments[0].pluginDir;
+    const rB1Fail = runCli(["install", "--target", tB1, "--attach", "orca,paseo", "--project", p], { env: { ...envB, PASEO_SERVER_BIN: failSecond } });
+    assert.equal(rB1Fail.status, 3);
+    assert.equal(runCli(["install", "--target", tB2, "--attach", "orca", "--project", p], { env: envB }).status, 0);
+    assert.equal(runCli(["uninstall", "--target", tB2, "--detach", "orca", "--project", p], { env: envB }).status, 0);
+    assert.equal(fs.existsSync(pluginB), true, "prior Orca attachment ref on B1 must be restored on failed reinstall");
+
+    // C: fresh multi-attach failure cleans up newly created paseo.json registration
+    const envC = makeEnv(path.join(t, "env-C"), { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` });
+    const t3Fail2 = path.join(bin, "t3-fail2");
+    fs.writeFileSync(
+      t3Fail2,
+      `#!/bin/sh\nif [ -d "$4/rn-how" ]; then exit 1; fi\nexec "${path.join(bin, "t3")}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const rC = runCli(["install", "--target", path.join(t, "C-multi"), "--attach", "paseo,t3-code", "--project", p], {
+      env: { ...envC, PASEO_SERVER_BIN: path.join(bin, "paseo"), T3_SERVER_BIN: t3Fail2 },
+    });
+    assert.equal(rC.status, 3);
+    assert.equal(fs.existsSync(path.join(envC.RENACIMIENTO_DATA_HOME, "registrations", "paseo.json")), false);
+
+    // I: selective gitignore exposing .renacimiento/adapters/octopus/driver.mjs & LICENSE is refused
+    const gI = path.join(t, "gI");
+    fs.mkdirSync(gI, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: gI });
+    execFileSync("git", ["config", "user.name", "x"], { cwd: gI });
+    execFileSync("git", ["config", "user.email", "x@x"], { cwd: gI });
+    fs.writeFileSync(path.join(gI, ".gitignore"), "skills/\n.renacimiento/**/*.md\n.renacimiento/**/*.json\n.renacimiento/**/*.bin\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: gI });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: gI });
+    const resI = runCli(["install", "--scope", "project", "--self-contained", "--target", path.join(gI, "skills"), "--project", gI], { env });
+    assert.equal(resI.status, 4);
+    assert.equal(resI.json.code, "PROJECT_TARGET_NOT_IGNORED");
+
+    // G: T3 exit-2 with explicit foreign ownerRunId MUST block even if runs has length 1
+    fake("t3-code", "t3", (s) =>
+      s
+        .replace("process.env.FAKE_FAULT", '"stale-exit-2"')
+        .replace('["run-t3-earlier", "run-t3-current"]', '["run-t3-current"]')
+    );
+    const phG = path.join(t, "phG.json");
+    fs.writeFileSync(phG, JSON.stringify({ runId: "r3f-g", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "s", goal: "g" }] }));
+    const resG = cli(["dispatch", "start", "--adapter", "t3-code", "--route", "host_cli", "--phase", phG]);
+    assert.equal(resG.status, 3);
+
+    // D, E, F (Opus-F1), H: Octopus routing/empty seatId, stale delivery wait, overflow expected_count=1 + seal reject, answer retry
+    const relay = (r, val, cmdArgs = ["resume"]) =>
+      cli(
+        ["dispatch", ...cmdArgs, "--op", r.json.opId, "--results", "-"],
+        JSON.stringify({ opId: r.json.opId, stepId: r.json.stepId, requestDigest: r.json.requestDigest, results: { [r.json.calls[0].callId]: val } })
+      );
+    const drive = async (r, mObj) => {
+      for (let i = 0; r.status === 10 && i < 20; i++) {
+        const c = r.json.calls[0];
+        r = relay(r, c.kind === "mcp.listTools" ? await mObj.listTools() : await mObj.call(c));
+      }
+      return r;
+    };
+
+    // D & E & H: conflicting outer seat_id, empty report.seatId:"", stale delivery wait replay, and answer retry after {recorded:false}
+    const mDE = createFakeOctopusMcp();
+    const phDE = path.join(t, "phDE.json");
+    fs.writeFileSync(phDE, JSON.stringify({ runId: "r3f-de", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "b", target: "codex" }] }));
+    const rDE = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phDE]), mDE);
+    const sa = rDE.json.ledger.seats.a;
+    // D1: conflicting outer seat_id:"b" with a.taskId rejected
+    const d1 = relay(cli(["dispatch", "resume", "--run", "r3f-de"]), {
+      events: [{ payload: { seat_id: "b", task_id: sa.taskId, delivery_id: sa.activeDeliveryId, status: "done", report: { attemptId: 1, verdict: "PASS" } } }],
+    });
+    assert.equal(d1.json.ledger.seats.a.status, "running");
+    // D2: explicit empty report.seatId:"" rejected
+    const d2 = relay(cli(["dispatch", "resume", "--run", "r3f-de"]), {
+      events: [{ payload: { task_id: sa.taskId, delivery_id: sa.activeDeliveryId, status: "done", report: { seatId: "", attemptId: 1, verdict: "PASS" } } }],
+    });
+    assert.equal(d2.json.ledger.seats.a.status, "running");
+    // E & H: open q1, negative answer -> retry succeeds with delivery rotation -> replay old D1 MUST stay running!
+    const wOpen = relay(cli(["dispatch", "resume", "--run", "r3f-de"]), {
+      events: [{ payload: { task_id: sa.taskId, delivery_id: sa.activeDeliveryId, status: "needs_input", request_id: "q1", question: "old?" } }],
+    });
+    assert.equal(wOpen.json.ledger.seats.a.status, "awaiting_input");
+    const ansFail = relay(
+      cli(["dispatch", "answer", "--run", "r3f-de", "--seat", "a", "--request", "q1", "--message", "yes"]),
+      { ok: false, recorded: false },
+      ["answer", "--seat", "a", "--request", "q1", "--message", "yes"]
+    );
+    assert.equal(ansFail.status, 3);
+    // H: retry issues a fresh reply_thread (status 10) and succeeds!
+    const ansRetryStart = cli(["dispatch", "answer", "--run", "r3f-de", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(ansRetryStart.status, 10, "explicit answer retry after recorded:false must issue fresh MCP call");
+    const ansOk = relay(ansRetryStart, { ok: true, recorded: true, delivery_id: "next-dlv" }, ["answer", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(ansOk.status, 0);
+    assert.equal(ansOk.json.ledger.seats.a.status, "running");
+    // E: replay stale D1 -> MUST ignore and stay running!
+    const staleReplay = relay(cli(["dispatch", "resume", "--run", "r3f-de"]), {
+      events: [{ payload: { task_id: sa.taskId, delivery_id: sa.activeDeliveryId, status: "needs_input", request_id: "q1", question: "old?" } }],
+    });
+    assert.equal(staleReplay.json.ledger.seats.a.status, "running");
+    // E2: bare seat_id wait without task_id ignored
+    const bareWait = relay(cli(["dispatch", "resume", "--run", "r3f-de"]), {
+      events: [{ payload: { seat_id: "a", status: "needs_input", request_id: "q2", question: "bare?" } }],
+    });
+    assert.equal(bareWait.json.ledger.seats.a.status, "running");
+
+    // F (Opus-F1): overlapping windows (a,b,c maxConcurrent 2) -> completing ONLY a seals new batch for c with expected_count === 1 (NOT 2!)
+    const mF = createFakeOctopusMcp();
+    const sealCounts = [];
+    const trackedM = {
+      listTools: () => mF.listTools(),
+      call: (c) => {
+        if (c.tool === "batch_seal") sealCounts.push({ batchId: c.args.batch_id, expectedCount: c.args.expected_count });
+        return mF.call(c);
+      },
+    };
+    const phF = path.join(t, "phF.json");
+    fs.writeFileSync(phF, JSON.stringify({ runId: "r3f-f", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "b", target: "codex" }, { seatId: "c", target: "codex" }] }));
+    const rF = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF]), trackedM);
+    const fa = rF.json.ledger.seats.a;
+    let ovF = relay(cli(["dispatch", "resume", "--run", "r3f-f"]), {
+      events: [{ payload: { task_id: fa.taskId, delivery_id: fa.activeDeliveryId, status: "done", report: { attemptId: 1, verdict: "PASS", transportStatus: "agreed" } } }],
+    });
+    ovF = await drive(ovF, trackedM);
+    assert.equal(ovF.status, 11);
+    assert.equal(sealCounts.length, 2);
+    assert.equal(sealCounts[0].expectedCount, 2);
+    assert.equal(sealCounts[1].expectedCount, 1, "overflow batch containing only seat c must seal with expected_count=1, NOT 2");
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});

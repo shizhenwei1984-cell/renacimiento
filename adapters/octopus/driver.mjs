@@ -245,6 +245,15 @@ export function createDriver({ manifest }) {
         },
         safety: "keyed",
       });
+      if (res?.ok === false || (res?.state && res.state !== "sealed" && res.state !== "settled")) {
+        return {
+          ok: false,
+          batchId,
+          state: res?.state ?? "open",
+          code: res?.code ?? "HOST_UNAVAILABLE",
+          reason: res?.reason ?? `batch_seal rejected (state=${res?.state ?? "unknown"})`,
+        };
+      }
       const wakeStatus =
         res.wake_delivery_state === "failed"
           ? "failed"
@@ -253,15 +262,15 @@ export function createDriver({ manifest }) {
             : res.wake_delivered
               ? "delivered"
               : "armed";
-      return { batchId, state: res.state, wakeStatus, deliveryRef: res.wake_delivery ?? null };
+      return { ok: true, batchId, state: res.state, wakeStatus, deliveryRef: res.wake_delivery ?? null };
     },
 
-    async respondToRequest({ seatId, threadId, nativeRequestId, message, newDeliveryId, hostPort = null }) {
+    async respondToRequest({ seatId, threadId, nativeRequestId, message, attempt = 1, newDeliveryId, hostPort = null }) {
       if (!hostPort) {
         return { ok: true, seatId, nativeRequestId, newDeliveryId: newDeliveryId ?? `oct_dlv_${nativeRequestId}_next` };
       }
       const res = await hostPort.mcp.call({
-        callId: `oct-reply-${nativeRequestId}`,
+        callId: `oct-reply-${nativeRequestId}-${attempt}`,
         server: "octopus-collab",
         tool: "reply_thread",
         args: { thread_id: threadId, message, status: "continue" },

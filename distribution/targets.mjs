@@ -174,10 +174,14 @@ export function verifyGitIgnored(projectRoot, targetDir) {
     return { ok: true }; // Target is outside git repo
   }
   const probeBase = rel.replace(/\/$/, "");
+  // Probe directory root plus representative skill, marker, script, and license paths so selective ignores cannot expose bundle files (I / R2-12)
   const probePaths = [
+    `${probeBase}/`,
     `${probeBase}/SKILL.md`,
     `${probeBase}/rn-probe/SKILL.md`,
     `${probeBase}/rn-probe/.renacimiento-owner.json`,
+    `${probeBase}/adapters/octopus/driver.mjs`,
+    `${probeBase}/LICENSE`,
     `${probeBase}/__renacimiento_probe__/probe.bin`,
   ];
   try {

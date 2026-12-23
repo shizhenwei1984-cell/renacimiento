@@ -244,7 +244,11 @@ export function createDriver({ manifest }) {
           const correlated =
             ourRunId &&
             pending.length > 0 &&
-            pending.every((p) => p.ownerRunId === ourRunId || (threadInfo.runs?.length === 1 && threadInfo.runs[0] === ourRunId));
+            pending.every((p) =>
+              p.ownerRunId !== undefined && p.ownerRunId !== null
+                ? p.ownerRunId === ourRunId
+                : threadInfo.runs?.length === 1 && threadInfo.runs[0] === ourRunId
+            );
 
           if (!correlated) {
             admissions.push({
