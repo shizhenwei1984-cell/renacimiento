@@ -1220,7 +1220,8 @@ export async function answerDispatchRequest({
     requireBundleManifest: Boolean(ledger.pinnedDomain?.bundleRoot),
   });
   const journal = new HostOperationJournal({ stateRoot, scopeKind: "run", scopeId: runId });
-  const answerAttemptKey = `${seatId}:${seat.activeDeliveryId ?? "d0"}:${nativeRequestId}`;
+  // Unambiguous JSON-tuple attempt key so colon/hyphen-bearing IDs can NEVER collide (F2)
+  const answerAttemptKey = JSON.stringify([seatId, seat.activeDeliveryId ?? null, nativeRequestId]);
   ledger.answerAttempts = ledger.answerAttempts ?? {};
   ledger.lastAnswerRefused = ledger.lastAnswerRefused ?? {};
   if (relayResults !== null) {
@@ -1238,6 +1239,27 @@ export async function answerDispatchRequest({
     }
   }
   const answerAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
+
+  // Detect any pre-upgrade legacy reply_thread journal entry for this seat's thread & requestId so mid-flight upgrades never duplicate unkeyed replies (F3)
+  let legacyCallId = null;
+  const jDoc = journal.load();
+  if (jDoc?.entries) {
+    const legacyCandidates = [
+      `oct-reply-${nativeRequestId}-${answerAttempt}`,
+      `oct-reply-${nativeRequestId}`,
+      `oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-${answerAttempt}`,
+    ];
+    for (const cid of legacyCandidates) {
+      const ent = jDoc.entries[cid];
+      if (!ent) continue;
+      if (seat.threadId && ent.requestPayload?.args?.thread_id && ent.requestPayload.args.thread_id !== seat.threadId) {
+        continue;
+      }
+      legacyCallId = cid;
+      break;
+    }
+  }
+
   const hostPort = createJournaledHostPort({
     journal,
     projectRoot: absProject,
@@ -1259,6 +1281,7 @@ export async function answerDispatchRequest({
         action,
         responder,
         attempt: answerAttempt,
+        legacyCallId,
         hostPort,
       });
       if (resp?.ok === false) {

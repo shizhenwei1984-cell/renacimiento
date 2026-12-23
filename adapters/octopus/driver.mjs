@@ -271,13 +271,19 @@ export function createDriver({ manifest }) {
       return { ok: true, batchId, state: res.state, wakeStatus, deliveryRef: res.wake_delivery ?? null };
     },
 
-    async respondToRequest({ seatId, threadId, deliveryId = null, nativeRequestId, message, attempt = 1, newDeliveryId, hostPort = null }) {
+    async respondToRequest({ seatId, threadId, deliveryId = null, nativeRequestId, message, attempt = 1, legacyCallId = null, newDeliveryId, hostPort = null }) {
       if (!hostPort) {
         return { ok: true, recorded: true, seatId, nativeRequestId, newDeliveryId: newDeliveryId ?? `oct_dlv_${nativeRequestId}_next` };
       }
-      // Scope callId to seatId + deliveryId + nativeRequestId + attempt so distinct seats sharing a requestId never collide!
+      // Unambiguous tuple-hashed callId so hyphen/colon-bearing IDs can NEVER collide; reuse legacyCallId if a pre-upgrade entry exists (F1/F3)
+      const tupleHash = crypto
+        .createHash("sha256")
+        .update(JSON.stringify([seatId ?? null, deliveryId ?? null, nativeRequestId ?? null, attempt]))
+        .digest("hex")
+        .slice(0, 24);
+      const callId = legacyCallId ?? `oct-reply-${tupleHash}`;
       const res = await hostPort.mcp.call({
-        callId: `oct-reply-${seatId ?? "seat"}-${deliveryId ?? "d0"}-${nativeRequestId}-${attempt}`,
+        callId,
         server: "octopus-collab",
         tool: "reply_thread",
         args: { thread_id: threadId, message, status: "continue" },

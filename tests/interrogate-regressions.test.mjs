@@ -1439,6 +1439,80 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     }
     const detLegP = runCli(["uninstall", "--target", tLegP, "--detach", "orca", "--project", p], { env: envLegP });
     assert.equal(detLegP.status, 0, "legacy bare-SHA pluginInventory must still detach cleanly");
+
+    // R6-final (Astra F1, F2, F3): hyphen & colon tuple-encoding collision immunity + mid-flight legacy oct-reply-q1-1 upgrade reconciliation
+    // F1: hyphen-bearing seat/delivery/request tuples MUST get distinct callIds
+    const mF1 = createFakeOctopusMcp();
+    const phF1 = path.join(t, "phF1.json");
+    fs.writeFileSync(
+      phF1,
+      JSON.stringify({ runId: "r6-f1", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "a-dlv_fake_2", target: "codex" }] })
+    );
+    const rF1 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF1]), mF1);
+    const f1a = rF1.json.ledger.seats.a;
+    const f1b = rF1.json.ledger.seats["a-dlv_fake_2"];
+    relay(cli(["dispatch", "resume", "--run", "r6-f1"]), {
+      events: [
+        { payload: { task_id: f1a.taskId, delivery_id: f1a.activeDeliveryId, status: "needs_input", request_id: `${f1b.activeDeliveryId}-q1`, question: "q?" } },
+        { payload: { task_id: f1b.taskId, delivery_id: f1b.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } },
+      ],
+    });
+    const f1aAns = cli(["dispatch", "answer", "--run", "r6-f1", "--seat", "a", "--request", `${f1b.activeDeliveryId}-q1`, "--message", "yes-a"]);
+    assert.equal(f1aAns.status, 10);
+    assert.equal(relay(f1aAns, { ok: true, recorded: true, delivery_id: "first-next" }, ["answer", "--seat", "a", "--request", `${f1b.activeDeliveryId}-q1`, "--message", "yes-a"]).status, 0);
+    const f1bAns = cli(["dispatch", "answer", "--run", "r6-f1", "--seat", "a-dlv_fake_2", "--request", "q1", "--message", "yes-b"]);
+    assert.equal(f1bAns.status, 10, "hyphen-colliding tuple must emit a distinct reply_thread, NOT replay seat a");
+
+    // F2: colon-bearing seat/delivery/request tuples MUST NOT collide on answerAttemptKey
+    const mF2 = createFakeOctopusMcp();
+    const phF2 = path.join(t, "phF2.json");
+    fs.writeFileSync(
+      phF2,
+      JSON.stringify({ runId: "r6-f2", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "a:dlv_fake_2", target: "codex" }] })
+    );
+    const rF2 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF2]), mF2);
+    const f2a = rF2.json.ledger.seats.a;
+    const f2b = rF2.json.ledger.seats["a:dlv_fake_2"];
+    relay(cli(["dispatch", "resume", "--run", "r6-f2"]), {
+      events: [
+        { payload: { task_id: f2a.taskId, delivery_id: f2a.activeDeliveryId, status: "needs_input", request_id: `${f2b.activeDeliveryId}:q1`, question: "q?" } },
+        { payload: { task_id: f2b.taskId, delivery_id: f2b.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } },
+      ],
+    });
+    // Leave A issued, refuse B with recorded:false, then re-answer A -> MUST return UNCERTAIN_LAUNCH (3), NOT attempt 2!
+    assert.equal(cli(["dispatch", "answer", "--run", "r6-f2", "--seat", "a", "--request", `${f2b.activeDeliveryId}:q1`, "--message", "yes-a"]).status, 10);
+    const f2bAns = cli(["dispatch", "answer", "--run", "r6-f2", "--seat", "a:dlv_fake_2", "--request", "q1", "--message", "yes-b"]);
+    assert.equal(f2bAns.status, 10);
+    assert.equal(relay(f2bAns, { ok: false, recorded: false }, ["answer", "--seat", "a:dlv_fake_2", "--request", "q1", "--message", "yes-b"]).status, 3);
+    const f2aAgain = cli(["dispatch", "answer", "--run", "r6-f2", "--seat", "a", "--request", `${f2b.activeDeliveryId}:q1`, "--message", "yes-a"]);
+    assert.equal(f2aAgain.status, 3);
+    assert.equal(f2aAgain.json.code, "UNCERTAIN_LAUNCH");
+
+    // F3: pre-upgrade outstanding legacy oct-reply-q1-1 journal entry blocks duplicate unkeyed reply AND accepts its original result
+    const mF3 = createFakeOctopusMcp();
+    const phF3 = path.join(t, "phF3.json");
+    fs.writeFileSync(phF3, JSON.stringify({ runId: "r6-f3", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const rF3 = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF3]), mF3);
+    const f3a = rF3.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r6-f3"]), {
+      events: [{ payload: { task_id: f3a.taskId, delivery_id: f3a.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    // Simulate a pre-upgrade 29e7205 issued entry `oct-reply-q1-1` in the run journal
+    const jF3 = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r6-f3" });
+    const legReq = { kind: "mcp.call", callId: "oct-reply-q1-1", server: "octopus-collab", tool: "reply_thread", args: { thread_id: f3a.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: "oct-reply-q1-1" };
+    jF3.recordIssued({ callId: "oct-reply-q1-1", effectKey: "oct-reply-q1-1", safety: "unkeyed", requestPayload: legReq });
+    const legRelay = jF3.openRelayStep([legReq]);
+    // Re-answering without relaying must return UNCERTAIN_LAUNCH (3), NEVER emit a second reply_thread!
+    const f3Dup = cli(["dispatch", "answer", "--run", "r6-f3", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(f3Dup.status, 3);
+    assert.equal(f3Dup.json.code, "UNCERTAIN_LAUNCH");
+    // Submitting the legacy relay result settles ANSWERED (0)!
+    const f3Settle = cli(
+      ["dispatch", "answer", "--seat", "a", "--request", "q1", "--message", "yes", "--op", legRelay.opId, "--results", "-"],
+      JSON.stringify({ opId: legRelay.opId, stepId: legRelay.stepId, requestDigest: legRelay.requestDigest, results: { "oct-reply-q1-1": { ok: true, recorded: true, delivery_id: "leg-next" } } })
+    );
+    assert.equal(f3Settle.status, 0);
+    assert.equal(f3Settle.json.ledger.seats.a.activeDeliveryId, "leg-next");
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }
