@@ -275,13 +275,13 @@ export function createDriver({ manifest }) {
       if (!hostPort) {
         return { ok: true, recorded: true, seatId, nativeRequestId, newDeliveryId: newDeliveryId ?? `oct_dlv_${nativeRequestId}_next` };
       }
-      // Unambiguous tuple-hashed callId so hyphen/colon-bearing IDs can NEVER collide; reuse legacyCallId if a pre-upgrade entry exists (F1/F3)
+      // Versioned, unambiguous tuple-hashed callId (distinct prefix `oct-reply-v2-` so new entries never match legacy patterns, F1/F3)
       const tupleHash = crypto
         .createHash("sha256")
         .update(JSON.stringify([seatId ?? null, deliveryId ?? null, nativeRequestId ?? null, attempt]))
         .digest("hex")
         .slice(0, 24);
-      const callId = legacyCallId ?? `oct-reply-${tupleHash}`;
+      const callId = legacyCallId ?? `oct-reply-v2-${tupleHash}`;
       const res = await hostPort.mcp.call({
         callId,
         server: "octopus-collab",

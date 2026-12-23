@@ -1513,6 +1513,79 @@ test("R3-final (A-I / Opus-F1): attach rollback safety/restore, outer-seat/empty
     );
     assert.equal(f3Settle.status, 0);
     assert.equal(f3Settle.json.ledger.seats.a.activeDeliveryId, "leg-next");
+
+    // F3-hardened (Astra #1, #2, #3):
+    // #1: Two threads await q1; A settles legacy oct-reply-q1-1 -> B MUST NOT replay A's receipt (positive requestSha256 check!)
+    const mF3b = createFakeOctopusMcp();
+    const phF3b = path.join(t, "phF3b.json");
+    fs.writeFileSync(phF3b, JSON.stringify({ runId: "r6-f3-iso", phaseId: "p", operationId: "feature.worker", maxConcurrent: 2, seats: [{ seatId: "a", target: "codex" }, { seatId: "b", target: "codex" }] }));
+    const rF3b = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF3b]), mF3b);
+    const f3ba = rF3b.json.ledger.seats.a;
+    const f3bb = rF3b.json.ledger.seats.b;
+    relay(cli(["dispatch", "resume", "--run", "r6-f3-iso"]), {
+      events: [
+        { payload: { task_id: f3ba.taskId, delivery_id: f3ba.activeDeliveryId, status: "needs_input", request_id: "q1", question: "qa?" } },
+        { payload: { task_id: f3bb.taskId, delivery_id: f3bb.activeDeliveryId, status: "needs_input", request_id: "q1", question: "qb?" } },
+      ],
+    });
+    const jF3b = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r6-f3-iso" });
+    const legA = { kind: "mcp.call", callId: "oct-reply-q1-1", server: "octopus-collab", tool: "reply_thread", args: { thread_id: f3ba.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: "oct-reply-q1-1" };
+    jF3b.recordIssued({ callId: "oct-reply-q1-1", effectKey: "oct-reply-q1-1", safety: "unkeyed", requestPayload: legA });
+    jF3b.recordReturned("oct-reply-q1-1", { ok: true, recorded: true, delivery_id: "a-next" });
+    assert.equal(cli(["dispatch", "answer", "--run", "r6-f3-iso", "--seat", "a", "--request", "q1", "--message", "yes"]).status, 0);
+    const bMustCall = cli(["dispatch", "answer", "--run", "r6-f3-iso", "--seat", "b", "--request", "q1", "--message", "yes"]);
+    assert.equal(bMustCall.status, 10, "seat b must NOT steal seat a's legacy oct-reply-q1-1 receipt");
+    assert.ok(bMustCall.json.calls[0].callId.startsWith("oct-reply-v2-"));
+
+    // #2: Legacy attempt 2 issued under old colon key migrates cleanly (UNCERTAIN_LAUNCH -> ANSWERED)
+    const mF3c = createFakeOctopusMcp();
+    const phF3c = path.join(t, "phF3c.json");
+    fs.writeFileSync(phF3c, JSON.stringify({ runId: "r6-f3-att2", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const rF3c = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF3c]), mF3c);
+    const f3ca = rF3c.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r6-f3-att2"]), {
+      events: [{ payload: { task_id: f3ca.taskId, delivery_id: f3ca.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    const stF3c = new R.RunLedgerStore({ stateRoot: env.RENACIMIENTO_STATE_HOME, dataRoot: env.RENACIMIENTO_DATA_HOME, projectRoot: p, runId: "r6-f3-att2" });
+    const lF3c = stF3c.load();
+    const oldColonKey = `a:${f3ca.activeDeliveryId}:q1`;
+    lF3c.answerAttempts = { [oldColonKey]: 2 };
+    lF3c.lastAnswerRefused = { [oldColonKey]: 1 };
+    stF3c.saveAtomic(lF3c);
+    const jF3c = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r6-f3-att2" });
+    const cid2 = `oct-reply-a-${f3ca.activeDeliveryId}-q1-2`;
+    const req2 = { kind: "mcp.call", callId: cid2, server: "octopus-collab", tool: "reply_thread", args: { thread_id: f3ca.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: cid2 };
+    jF3c.recordIssued({ callId: cid2, effectKey: cid2, safety: "unkeyed", requestPayload: req2 });
+    const rel2 = jF3c.openRelayStep([req2]);
+    assert.equal(cli(["dispatch", "answer", "--run", "r6-f3-att2", "--seat", "a", "--request", "q1", "--message", "yes"]).status, 3);
+    const ok2 = cli(
+      ["dispatch", "answer", "--seat", "a", "--request", "q1", "--message", "yes", "--op", rel2.opId, "--results", "-"],
+      JSON.stringify({ opId: rel2.opId, stepId: rel2.stepId, requestDigest: rel2.requestDigest, results: { [cid2]: { ok: true, recorded: true, delivery_id: "att2-next" } } })
+    );
+    assert.equal(ok2.status, 0);
+    assert.equal(ok2.json.ledger.seats.a.activeDeliveryId, "att2-next");
+
+    // #3: Bare legacy oct-reply-q1 refused with recorded:false is retired on retry (emits fresh oct-reply-v2- exit 10!)
+    const mF3d = createFakeOctopusMcp();
+    const phF3d = path.join(t, "phF3d.json");
+    fs.writeFileSync(phF3d, JSON.stringify({ runId: "r6-f3-bare", phaseId: "p", operationId: "feature.worker", seats: [{ seatId: "a", target: "codex" }] }));
+    const rF3d = await drive(cli(["dispatch", "start", "--adapter", "octopus", "--phase", phF3d]), mF3d);
+    const f3da = rF3d.json.ledger.seats.a;
+    relay(cli(["dispatch", "resume", "--run", "r6-f3-bare"]), {
+      events: [{ payload: { task_id: f3da.taskId, delivery_id: f3da.activeDeliveryId, status: "needs_input", request_id: "q1", question: "q?" } }],
+    });
+    const jF3d = new R.HostOperationJournal({ stateRoot: env.RENACIMIENTO_STATE_HOME, scopeKind: "run", scopeId: "r6-f3-bare" });
+    const reqBare = { kind: "mcp.call", callId: "oct-reply-q1", server: "octopus-collab", tool: "reply_thread", args: { thread_id: f3da.threadId, message: "yes", status: "continue" }, safety: "unkeyed", effectKey: "oct-reply-q1" };
+    jF3d.recordIssued({ callId: "oct-reply-q1", effectKey: "oct-reply-q1", safety: "unkeyed", requestPayload: reqBare });
+    const relBare = jF3d.openRelayStep([reqBare]);
+    const refBare = cli(
+      ["dispatch", "answer", "--seat", "a", "--request", "q1", "--message", "yes", "--op", relBare.opId, "--results", "-"],
+      JSON.stringify({ opId: relBare.opId, stepId: relBare.stepId, requestDigest: relBare.requestDigest, results: { "oct-reply-q1": { ok: false, recorded: false } } })
+    );
+    assert.equal(refBare.status, 3);
+    const retryBare = cli(["dispatch", "answer", "--run", "r6-f3-bare", "--seat", "a", "--request", "q1", "--message", "yes"]);
+    assert.equal(retryBare.status, 10, "bare legacy oct-reply-q1 must retire after recorded:false and issue fresh v2 call");
+    assert.ok(retryBare.json.calls[0].callId.startsWith("oct-reply-v2-"));
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }

@@ -1224,6 +1224,23 @@ export async function answerDispatchRequest({
   const answerAttemptKey = JSON.stringify([seatId, seat.activeDeliveryId ?? null, nativeRequestId]);
   ledger.answerAttempts = ledger.answerAttempts ?? {};
   ledger.lastAnswerRefused = ledger.lastAnswerRefused ?? {};
+  // Migrate pre-upgrade attempt state from legacy key formats so in-flight attempt #2+ survives upgrade cleanly (F3 #2)
+  if (ledger.answerAttempts[answerAttemptKey] === undefined) {
+    const legacyAttemptKeys = [
+      `${seatId}:${seat.activeDeliveryId ?? "d0"}:${nativeRequestId}`,
+      `${seatId}:${nativeRequestId}`,
+    ];
+    for (const lk of legacyAttemptKeys) {
+      if (typeof ledger.answerAttempts[lk] === "number") {
+        ledger.answerAttempts[answerAttemptKey] = ledger.answerAttempts[lk];
+        if (ledger.lastAnswerRefused[lk] !== undefined) {
+          ledger.lastAnswerRefused[answerAttemptKey] = ledger.lastAnswerRefused[lk];
+        }
+        store.saveAtomic(ledger);
+        break;
+      }
+    }
+  }
   if (relayResults !== null) {
     const ing = journal.ingestRelayResults(relayResults);
     if (!ing.ok) return { status: "BLOCKED", ...ing, runId };
@@ -1240,23 +1257,32 @@ export async function answerDispatchRequest({
   }
   const answerAttempt = ledger.answerAttempts[answerAttemptKey] ?? 1;
 
-  // Detect any pre-upgrade legacy reply_thread journal entry for this seat's thread & requestId so mid-flight upgrades never duplicate unkeyed replies (F3)
+  // Detect any pre-upgrade legacy reply_thread journal entry via POSITIVE cryptographic requestSha256 match (F3 #1/#2/#3)
   let legacyCallId = null;
   const jDoc = journal.load();
-  if (jDoc?.entries) {
+  if (jDoc?.entries && seat.threadId) {
     const legacyCandidates = [
-      `oct-reply-${nativeRequestId}-${answerAttempt}`,
-      `oct-reply-${nativeRequestId}`,
       `oct-reply-${seatId}-${seat.activeDeliveryId ?? "d0"}-${nativeRequestId}-${answerAttempt}`,
+      `oct-reply-${nativeRequestId}-${answerAttempt}`,
+      // Retire attempt-independent bare `oct-reply-${nativeRequestId}` after attempt 1 is refused (F3 #3)
+      ...(answerAttempt === 1 ? [`oct-reply-${nativeRequestId}`] : []),
     ];
     for (const cid of legacyCandidates) {
       const ent = jDoc.entries[cid];
       if (!ent) continue;
-      if (seat.threadId && ent.requestPayload?.args?.thread_id && ent.requestPayload.args.thread_id !== seat.threadId) {
-        continue;
+      const expectedDigest = digestRequest({
+        kind: "mcp.call",
+        callId: cid,
+        server: "octopus-collab",
+        tool: "reply_thread",
+        args: { thread_id: seat.threadId, message, status: "continue" },
+        safety: "unkeyed",
+        effectKey: cid,
+      });
+      if (ent.requestSha256 === expectedDigest) {
+        legacyCallId = cid;
+        break;
       }
-      legacyCallId = cid;
-      break;
     }
   }
 
