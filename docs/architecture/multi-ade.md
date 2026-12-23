@@ -177,7 +177,7 @@ reduce(state: PhaseLedger, event: DispatchEvent): {
 
 The static `12 seam / 46 pure` stub split is **removed**. Raw markdown links and named skill references (`teach -> how`, `figure-it-out -> architect -> arena`, `figure-it-out -> show-me-your-work`, `no-prose -> ../poteto-mode/playbooks/eval.md`) cross any static partition.
 
-- **Every public entry binds one immutable `EntryContext`**:
+- **Every public entry binds one immutable `EntryContext`** (in Slice 2 unified installs, thin entries carry an immutable `InstallContext` pointing to `canonicalCoreRoot` and resolve the concrete `EntryContext` lazily at runtime via `runtime/ade-resolver.mjs`, pinning it into `ledger.json` for resumes and into `WorkerContext` for delegated workers; see [slice2-design.md](./slice2-design.md)):
   ```ts
   type EntryContext = {
     adapterId: string;
@@ -218,7 +218,7 @@ interface DispatchDriver {
 
 **How heterogeneous ADE transports fit without lowest-common-denominator loss:**
 - **Octopus**: maps `openPhase` → `batch_open`, `launchGroup` → iterating `orderedSeats` via `delegate_task`, `sealPhase` → `batch_seal`; enforces current `activeDeliveryId`, handles distinct `needs_input` notice vs settlement wake (rotating `activeDeliveryId` on reply), and recovers failed/ambiguous wake delivery via exact-ID `read_session`/`await_events(timeout=0)` reconciliation.
-- **Super Engineering (SE)**: maps `launchGroup(orderedSeats)` to a **single keyed `se team` / `se layout` submission** for 1–8 roles with scoped flags and report-file collection, returning per-seat admissions (preserving any missing/rejected role in the denominator without shrinking it), plus external sandbox copies and `shared/readonly_guard.py` for `read_only_audited` operations.
+- **Super Engineering (SE)**: maps `launchGroup(orderedSeats)` to a **single `se team` / `se layout` submission** (idempotency key supplied, replay safety `unkeyed` until live probe P3 proves caller-scoped post-completion retention) for 1–8 roles with scoped flags and report-file collection when seats share a workspace (`placement: "shared"`), returning per-seat admissions (preserving any missing/rejected role in the denominator without shrinking it), plus external sandbox copies and `shared/readonly_guard.py` for `read_only_audited` operations. Because a single `se team run` binds one `--worktree`, multi-seat independent placement requires either one single-seat submission (key supplied, replay `unkeyed` until P3) per verified independent worktree/copy (with per-run wake correlation tracked in the reducer, pending live probe P10) or failing closed with `PLACEMENT_UNVERIFIED`—never prompt-only `cd`.
 - **Orca**: maps `launchGroup` onto Orca `Run` windows (respecting Orca's 4-concurrent window, feeding per-worker wake events into the reducer's join gate, child worktree placement, and Orca transcript lookup).
 - **Paseo**: distinguishes MCP attached children (defaulting to caller workspace and subscription) from external launch; models permission checkpoints as correlated `PendingHostRequest` carrying `{ ownerSeatId, nativeRequestId }` while preserving the existing subscription without forcing turn rotation.
 - **T3 Code**: distinguishes internal delegation (inheriting caller permission ceiling) from external launch (separate request recovery); treats CLI wait exit code `2` strictly as a correlated wait signal—verifying that the pending request belongs to the active `ownerRunId`/`ownerSeatId` before responding, and blocking stale earlier-run requests.
@@ -305,7 +305,7 @@ Rather than forcing universal pointer stubs, `distribution/` provides shared saf
   - `pointer_stub` (e.g. SE local/WSL placement referencing canonical bundle root so scripts/docs resolve intact)
   - `owned_tree` (e.g. Octopus copying a complete self-owned skill tree with preserved relative scripts and docs)
   - `native_plugin` (e.g. Orca publishing executable plugin manifest `orca-plugin.json` + `main.mjs` + WSL refresh)
-  - `server_registered` (e.g. Paseo daemon / T3 server probe verifying worker-visible skill paths before registration)
+  - `server_verified` (renamed from `server_registered` before `slice2-core-freeze`: Paseo daemon / T3 server probe verifying worker-visible skill roots locally and recording audited visibility registrations)
 - No universal slash-command or path convention is promised by core.
 
 ---
