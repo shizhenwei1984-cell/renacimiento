@@ -1,0 +1,14 @@
+Usage: se team run [options]
+
+Options:
+  --label <name>              Seat label (repeatable, 1-8 roles)
+  --provider <provider>       Provider ID for preceding label
+  --model <model>             Model ID for preceding label
+  --reasoning <level>         Reasoning effort (low|medium|high)
+  --prompt <text>             Inline prompt text
+  --prompt-file <path>        File containing prompt brief
+  --result-file <path>        External result output file path
+  --notify <target>           Wake target (self)
+  --idempotency-key <key>     Caller-scoped submission key
+  --worktree <path>           Single worktree path shared by team run
+  --output <format>           Output format (text|json)

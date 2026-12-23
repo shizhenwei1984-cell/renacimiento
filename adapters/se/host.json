@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "envOverride": "RENACIMIENTO_SE_BIN",
+  "binaryName": "se",
+  "appBundleCandidates": [
+    "/Applications/Super Engineering.app/Contents/MacOS/se",
+    "/usr/local/bin/se"
+  ],
+  "requiredTeamRunFlags": [
+    "--label",
+    "--provider",
+    "--model",
+    "--reasoning",
+    "--notify",
+    "--idempotency-key",
+    "--worktree",
+    "--output"
+  ]
+}

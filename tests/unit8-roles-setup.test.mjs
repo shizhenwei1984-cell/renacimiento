@@ -86,6 +86,7 @@ test("U8-2: setup plan -> apply --expect CAS check, Octopus project-only enforce
       ...process.env,
       RENACIMIENTO_CONFIG_HOME: path.join(tmp, "cfg"),
       RENACIMIENTO_STATE_HOME: path.join(tmp, "state"),
+      RENACIMIENTO_SE_BIN: path.join(REPO_ROOT, "tests", "fakes", "se", "fake-se.mjs"),
     };
 
     // Octopus refuses --scope user (project-only invariant!)

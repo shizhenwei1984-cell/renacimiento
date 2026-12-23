@@ -1,0 +1,23 @@
+{
+  "server": "octopus-collab",
+  "recordedVersion": "2026-12-23",
+  "tools": [
+    "await_events",
+    "batch_open",
+    "batch_resume",
+    "batch_seal",
+    "cancel_task",
+    "delegate_task",
+    "fetch_workspace",
+    "list_peers",
+    "orchestrator_capabilities",
+    "prepare_source_snapshot",
+    "read_delegated_artifact",
+    "read_session",
+    "release_source_snapshot",
+    "remove_workspace",
+    "reply_thread",
+    "send_message",
+    "workspace_status"
+  ]
+}

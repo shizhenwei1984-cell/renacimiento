@@ -176,7 +176,13 @@ export function createJournaledHostPort({
           });
           child.on("error", (err) => {
             clearTimeout(timer);
-            reject(err);
+            if (err.code === "ENOENT") {
+              const mapped = new Error(`Host executable not found: ${safeFile}`);
+              mapped.code = "HOST_NOT_FOUND";
+              reject(mapped);
+            } else {
+              reject(err);
+            }
           });
           child.on("close", (code) => {
             clearTimeout(timer);
