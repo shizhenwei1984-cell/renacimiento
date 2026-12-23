@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "id": "orca",
+  "displayName": "Orca",
+  "version": "0.2.0",
+  "defaultPrefix": "orca-",
+  "driverEntry": "./driver.mjs",
+  "distributionMode": "native_plugin",
+  "allowUserDefaultRoles": true,
+  "setupSkill": "./skills/setup/SKILL.md",
+  "docs": {
+    "dispatch": "./docs/dispatch.md",
+    "roleConfig": "./docs/role-config.md",
+    "runtime": "./docs/runtime.md"
+  },
+  "detection": {
+    "rules": [
+      {
+        "route": "host_cli",
+        "tier": "session_env",
+        "envPresent": ["ORCA_CLI_COMMAND", "ORCA_DEV_REPO_ROOT"],
+        "autoBindAllowed": true
+      }
+    ]
+  },
+  "hostProcessEnv": ["ORCA_CLI_COMMAND", "ORCA_DEV_REPO_ROOT"],
+  "extensions": {
+    "transport": "orca-cli",
+    "maxConcurrentWindow": 4,
+    "pluginManifestVersion": 2
+  }
+}
